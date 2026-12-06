@@ -1,0 +1,36 @@
+{
+  "workspace": "pr-review-workspace",
+  "vaultDir": "vault",
+  "agentsDir": "agents",
+  "stateDir": ".state",
+  "providerPolicy": {
+    "allowedProviders": ["anthropic", "openai", "ollama"],
+    "deniedProviders": []
+  },
+  "providers": {
+    "anthropic": {
+      "kind": "anthropic",
+      "apiKeyEnv": "ANTHROPIC_API_KEY"
+    },
+    "openai": {
+      "kind": "openai",
+      "apiKeyEnv": "OPENAI_API_KEY"
+    },
+    "ollama": {
+      "kind": "ollama",
+      "baseUrl": "http://127.0.0.1:11434"
+    }
+  },
+  "catchup": {
+    "maxAdmitPerCycle": 5,
+    "maxConcurrency": 2
+  },
+  "gates": [
+    {
+      "scope": "example-org/example-repo",
+      "action": "post_review",
+      "mode": "shadow",
+      "reason": "default shadow mode: write drafts to the local vault for operator review before posting externally"
+    }
+  ]
+}

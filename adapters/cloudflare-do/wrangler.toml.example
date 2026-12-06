@@ -1,0 +1,64 @@
+# Copy this file to `wrangler.toml` (do NOT commit secrets here).
+# Manage all tokens and API keys exclusively via `wrangler secret put`
+# (or `.dev.vars` for local `wrangler dev` — `.dev.vars` is gitignored).
+
+name = "agent-workspace-kit"
+main = "src/worker.ts"
+compatibility_date = "2026-01-01"
+
+# Each named workspace maps 1:1 to a strongly consistent Durable Object via
+# `env.WORKSPACES.idFromName(workspaceName)`.
+[durable_objects]
+bindings = [
+  { name = "WORKSPACES", class_name = "WorkspaceDurableObject" }
+]
+
+# SQLite-backed Durable Objects (recommended for new Cloudflare deployments).
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WorkspaceDurableObject"]
+
+[vars]
+# Default workspace used when requests hit bare `/api/*` or `/metrics` paths
+# instead of `/workspaces/:name/*`.
+DEFAULT_WORKSPACE = "default"
+OPERATOR_NAME = "operator"
+
+# Strict comma-separated provider allowlist enforced BEFORE any outbound model
+# HTTP call. Empty value denies all model calls (fail-closed).
+ALLOWED_PROVIDERS = "anthropic,openai"
+# Optional explicit denylist (takes precedence over ALLOWED_PROVIDERS):
+# DENIED_PROVIDERS = "openai"
+
+# Wakeup / alarm catch-up bounds (prevents storms after long idle windows).
+MAX_ADMIT_PER_CYCLE = "5"
+MAX_CONCURRENCY = "2"
+
+# Set to "true" ONLY if a Prometheus scraper reads GET /metrics without Bearer auth.
+# Applies ONLY to DEFAULT_WORKSPACE (bare `/metrics` or `/workspaces/<DEFAULT_WORKSPACE>/metrics`).
+# All `/api/*` routes and non-default `/workspaces/:name/metrics` still require `OPERATOR_TOKEN`.
+ALLOW_PUBLIC_METRICS = "false"
+
+# --- Optional: GitHub Contents API Vault ---
+# When GITHUB_OWNER, GITHUB_REPO, and secret GITHUB_TOKEN are all configured,
+# workspace agent folders and generated drafts read/write directly to GitHub via
+# the REST Contents API. Leave unset to use `KvOverlayVaultStore` inside DO storage.
+# GITHUB_OWNER = "your-org"
+# GITHUB_REPO = "your-workspace-vault"
+# GITHUB_BRANCH = "main"
+# GITHUB_ROOT_PREFIX = "vault"
+# GITHUB_API_BASE_URL = "https://api.github.com"
+
+# --- Optional: Custom OpenAI-compatible Model Endpoint / Gateway (https:// required) ---
+# CUSTOM_MODEL_BASE_URL = "https://models.example.com/v1"
+# ANTHROPIC_BASE_URL = "https://api.anthropic.com"
+# OPENAI_BASE_URL = "https://api.openai.com"
+# GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
+
+# --- Required Secrets (set via Wrangler CLI, never in wrangler.toml) ---
+#   wrangler secret put OPERATOR_TOKEN        # Required in non-dev mode (fails closed HTTP 503 if unset)
+#   wrangler secret put ANTHROPIC_API_KEY     # Needed if "anthropic" is in ALLOWED_PROVIDERS
+#   wrangler secret put OPENAI_API_KEY        # Needed if "openai" is in ALLOWED_PROVIDERS
+#   wrangler secret put GEMINI_API_KEY        # Needed if "google" or "gemini" is in ALLOWED_PROVIDERS
+#   wrangler secret put CUSTOM_MODEL_API_KEY  # Optional for custom OpenAI-compatible gateways
+#   wrangler secret put GITHUB_TOKEN          # Fine-grained PAT (Contents: Read & Write) for GitHubApiVaultStore

@@ -1,0 +1,14 @@
+{
+  "name": "reviewer",
+  "description": "Shadow-mode pull request reviewer that writes structured Markdown review drafts into the workspace vault.",
+  "model": {
+    "provider": "anthropic",
+    "modelId": "claude-sonnet-4-5"
+  },
+  "thinkingLevel": "medium",
+  "tools": [
+    "read_pr_diff",
+    "read_vault_note"
+  ],
+  "maxTurns": 8
+}

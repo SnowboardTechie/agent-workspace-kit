@@ -1,0 +1,20 @@
+{
+  "name": "@agent-workspace-kit/terminal-hooks",
+  "version": "0.1.0",
+  "description": "Thin terminal session hook wrapper supporting Rex, Herdr, and plain terminal fallback",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "bin": {
+    "agent-session": "./bin/agent-session.sh"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "test": "node --test test/*.test.ts"
+  }
+}

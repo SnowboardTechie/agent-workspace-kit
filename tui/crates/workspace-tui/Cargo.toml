@@ -1,0 +1,24 @@
+[package]
+name = "workspace-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Generic stateless operator TUI for agent-workspace-kit (Items, Gates, Feed, Status)"
+publish = false
+
+[[bin]]
+name = "workspace-tui"
+path = "src/main.rs"
+
+[dependencies]
+kit-ui = { path = "../kit-ui" }
+ratatui.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+anyhow.workspace = true
+url.workspace = true
+unicode-width.workspace = true
+futures-util.workspace = true
+crossterm.workspace = true

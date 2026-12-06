@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.base.json",
+  "files": [],
+  "references": [
+    { "path": "./packages/core" },
+    { "path": "./packages/model-proxy" },
+    { "path": "./packages/terminal-hooks" },
+    { "path": "./adapters/local" },
+    { "path": "./adapters/cloudflare-do" }
+  ]
+}

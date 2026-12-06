@@ -1,0 +1,29 @@
+{
+  "name": "agent-workspace-kit",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Portable, durable agent workspace kit: runtime-agnostic core, credential-isolating model proxy, local MacBook Pro (Pi Durable + Nix) and Cloudflare Durable Objects adapters, and stateless Rust Rex TUI",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "adapters/*"
+  ],
+  "scripts": {
+    "typecheck": "tsc -b --noEmit",
+    "build": "tsc -b",
+    "test:core": "node --test packages/core/test/*.test.ts",
+    "test:model-proxy": "node --test packages/model-proxy/test/*.test.ts",
+    "test:local": "node --test adapters/local/test/*.test.ts",
+    "test:cloudflare": "node --test adapters/cloudflare-do/test/*.test.ts",
+    "test:terminal-hooks": "node --test packages/terminal-hooks/test/*.test.ts",
+    "test": "node --test packages/core/test/*.test.ts packages/model-proxy/test/*.test.ts adapters/local/test/*.test.ts adapters/cloudflare-do/test/*.test.ts packages/terminal-hooks/test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

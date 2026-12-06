@@ -1,0 +1,20 @@
+{
+  "name": "@agent-workspace-kit/model-proxy",
+  "version": "0.1.0",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "description": "Credential-isolating loopback HTTP model proxy for agent-workspace-kit",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    }
+  },
+  "dependencies": {
+    "@agent-workspace-kit/core": "*"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "test": "node --test test/*.test.ts"
+  }
+}

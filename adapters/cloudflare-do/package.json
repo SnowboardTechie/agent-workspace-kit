@@ -1,0 +1,25 @@
+{
+  "name": "@agent-workspace-kit/adapter-cloudflare-do",
+  "version": "0.1.0",
+  "description": "Cloudflare Durable Objects host adapter for agent-workspace-kit (native DO storage + alarms, GitHub Contents API & DO-overlay vaults, Worker-boundary model client)",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    },
+    "./worker": {
+      "types": "./dist/src/worker.d.ts",
+      "default": "./dist/src/worker.js"
+    }
+  },
+  "dependencies": {
+    "@agent-workspace-kit/core": "0.1.0"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  }
+}

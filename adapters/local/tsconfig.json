@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "rootDir": ".",
+    "outDir": "./dist",
+    "lib": ["ES2023", "DOM"]
+  },
+  "references": [
+    { "path": "../../packages/core" },
+    { "path": "../../packages/model-proxy" }
+  ],
+  "include": ["src/**/*.ts", "test/**/*.ts"]
+}
