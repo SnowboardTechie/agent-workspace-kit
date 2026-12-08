@@ -163,6 +163,16 @@ pub fn format_ago(millis: i64, now_millis: i64) -> String {
     }
 }
 
+/// Relative future countdown like `in 3h 14m`, `now`.
+pub fn format_countdown(target_millis: i64, now_millis: i64) -> String {
+    let diff = (target_millis - now_millis) / 1000;
+    if diff <= 0 {
+        "now".into()
+    } else {
+        format!("in {}", format_duration_secs(diff))
+    }
+}
+
 /// Compact display of an ISO-8601 string (`YYYY-MM-DD HH:MM`), falling back to raw text.
 pub fn short_iso(iso: &str) -> String {
     parse_iso_to_millis(iso)
@@ -194,5 +204,7 @@ mod tests {
         assert_eq!(format_duration_secs(7_380), "2h 3m");
         assert_eq!(format_ago(100_000, 102_000), "just now");
         assert_eq!(format_ago(100_000, 400_000), "5m ago");
+        assert_eq!(format_countdown(100_000, 100_000), "now");
+        assert_eq!(format_countdown(4_000_000, 400_000), "in 1h");
     }
 }

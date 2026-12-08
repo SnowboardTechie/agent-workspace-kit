@@ -6,14 +6,11 @@
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.0.0",
+    "pnpm": ">=10.0.0"
   },
-  "workspaces": [
-    "packages/*",
-    "adapters/*"
-  ],
   "scripts": {
-    "typecheck": "tsc -b --noEmit",
+    "typecheck": "tsc -b",
     "build": "tsc -b",
     "test:core": "node --test packages/core/test/*.test.ts",
     "test:model-proxy": "node --test packages/model-proxy/test/*.test.ts",

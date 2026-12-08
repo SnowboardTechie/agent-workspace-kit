@@ -41,7 +41,7 @@ Many engineers start with `adapters/local` on a work MacBook Pro or Linux laptop
 2. **Local tool commands share your OS user account:** If you give a laptop agent a local shell or filesystem tool, that process inherits your user's permissions — including `~/.ssh`, `~/.aws`, `~/.kube`, browser profiles, and other repositories on disk.
 3. **No kernel-level egress filtering:** A local tool process can reach any network endpoint your laptop can reach.
 
-**Operational rule for laptop mode:** When polling untrusted repositories or external pull requests on a laptop, keep agents **API-read-only** (fetch diffs/metadata over read-only API calls, synthesize a Markdown review draft in the vault, keep external writes in `shadow` mode). Do **not** run `npm install`, `pytest`, `cargo test`, or arbitrary build scripts from untrusted branches under your laptop user account — move code-executing agents to a **Sandboxed VM + Host Proxies** or an isolated remote sandbox `ToolEnv`.
+**Operational rule for laptop mode:** When polling untrusted repositories or external pull requests on a laptop, keep agents **API-read-only** (fetch diffs/metadata over read-only API calls, synthesize a Markdown review draft in the vault, keep external writes in `shadow` mode). Do **not** run `npm/pnpm install`, `pytest`, `cargo test`, or arbitrary build scripts from untrusted branches under your laptop user account — move code-executing agents to a **Sandboxed VM + Host Proxies** or an isolated remote sandbox `ToolEnv`.
 
 ---
 

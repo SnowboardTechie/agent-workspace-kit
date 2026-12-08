@@ -4,6 +4,12 @@
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "description": "Credential-isolating loopback HTTP model proxy for agent-workspace-kit",
+  "files": [
+    "dist/src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": {
       "types": "./dist/src/index.d.ts",
@@ -11,7 +17,7 @@
     }
   },
   "dependencies": {
-    "@agent-workspace-kit/core": "*"
+    "@agent-workspace-kit/core": "workspace:*"
   },
   "scripts": {
     "build": "tsc -b",

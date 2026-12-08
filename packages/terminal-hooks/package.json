@@ -4,6 +4,13 @@
   "description": "Thin terminal session hook wrapper supporting Rex, Herdr, and plain terminal fallback",
   "license": "MIT OR Apache-2.0",
   "type": "module",
+  "files": [
+    "dist/src",
+    "bin"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "bin": {
     "agent-session": "./bin/agent-session.sh"
   },

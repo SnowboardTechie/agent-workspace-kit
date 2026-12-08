@@ -6,7 +6,14 @@
  * Objects, or a team's custom host) speaks these exact types.
  */
 
-export type ThinkingLevel = "off" | "low" | "medium" | "high";
+export type ThinkingLevel =
+  | "off"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
 
 export interface ModelRef {
   readonly provider: string;
@@ -25,6 +32,15 @@ export interface SkillDefinition {
   readonly description: string;
   readonly content: string;
   readonly path: string;
+}
+
+export interface AgentSettings {
+  readonly name?: string;
+  readonly description?: string;
+  readonly model?: ModelRef;
+  readonly thinkingLevel?: ThinkingLevel;
+  readonly tools?: readonly string[];
+  readonly maxTurns?: number;
 }
 
 export interface AgentDefinition {

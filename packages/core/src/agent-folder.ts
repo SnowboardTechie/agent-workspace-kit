@@ -1,5 +1,12 @@
 import { normalizeVaultPath, type VaultStore } from "./runtime.ts";
-import type { AgentDefinition, ModelRef, ProviderPolicy, SkillDefinition, ThinkingLevel } from "./types.ts";
+import type {
+  AgentDefinition,
+  AgentSettings,
+  ModelRef,
+  ProviderPolicy,
+  SkillDefinition,
+  ThinkingLevel,
+} from "./types.ts";
 
 export class ProviderPolicyError extends Error {
   readonly provider: string;
@@ -41,16 +48,158 @@ export function assertProviderAllowed(model: ModelRef, policy: ProviderPolicy): 
   }
 }
 
-interface RawAgentManifest {
-  name?: unknown;
-  description?: unknown;
-  model?: { provider?: unknown; modelId?: unknown };
-  thinkingLevel?: unknown;
-  tools?: unknown;
-  maxTurns?: unknown;
+const SETTINGS_KEYS: ReadonlySet<string> = new Set([
+  "name",
+  "description",
+  "model",
+  "thinkingLevel",
+  "tools",
+  "maxTurns",
+]);
+
+export const VALID_THINKING_LEVELS: ReadonlySet<string> = new Set<ThinkingLevel>([
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+export interface ParseAgentSettingsOptions {
+  readonly where?: string;
+  readonly requireName?: boolean;
+  readonly requireModel?: boolean;
+  readonly allowUnknownKeys?: boolean;
 }
 
-const VALID_THINKING: ReadonlySet<string> = new Set<ThinkingLevel>(["off", "low", "medium", "high"]);
+/**
+ * Parse and validate an `agent.json` settings object cleanly across both
+ * cross-runtime workspaces (`WorkspaceEngine`) and direct Pi Durable hosts.
+ */
+export function parseAgentSettings(
+  raw: unknown,
+  options: ParseAgentSettingsOptions = {},
+): AgentSettings {
+  const where = options.where ?? "agent.json";
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new AgentFolderError(`${where} must be a JSON object`);
+  }
+  const rec = raw as Record<string, unknown>;
+  if (!options.allowUnknownKeys) {
+    for (const key of Object.keys(rec)) {
+      if (!SETTINGS_KEYS.has(key)) {
+        throw new AgentFolderError(`${where} has an unknown setting ${key}`);
+      }
+    }
+  }
+
+  let name: string | undefined;
+  if (rec.name !== undefined) {
+    if (typeof rec.name !== "string" || rec.name.trim() === "") {
+      throw new AgentFolderError(`${where} requires a non-empty "name"`);
+    }
+    name = rec.name.trim();
+  } else if (options.requireName) {
+    throw new AgentFolderError(`${where} requires a non-empty "name"`);
+  }
+
+  let description: string | undefined;
+  if (rec.description !== undefined) {
+    if (typeof rec.description !== "string") {
+      throw new AgentFolderError(`${where}: description must be a string`);
+    }
+    description = rec.description.trim();
+  }
+
+  let model: ModelRef | undefined;
+  if (rec.model !== undefined) {
+    if (typeof rec.model !== "object" || rec.model === null || Array.isArray(rec.model)) {
+      throw new AgentFolderError(`${where} requires model.provider and model.modelId`);
+    }
+    const modelRec = rec.model as Record<string, unknown>;
+    const provider =
+      typeof modelRec.provider === "string" ? modelRec.provider.trim() : "";
+    const modelId =
+      typeof modelRec.modelId === "string" ? modelRec.modelId.trim() : "";
+    if (!provider || !modelId || Object.keys(modelRec).length !== 2) {
+      throw new AgentFolderError(`${where} requires model.provider and model.modelId`);
+    }
+    model = { provider, modelId };
+  } else if (options.requireModel) {
+    throw new AgentFolderError(`${where} requires model.provider and model.modelId`);
+  }
+
+  let thinkingLevel: ThinkingLevel | undefined;
+  if (rec.thinkingLevel !== undefined) {
+    if (
+      typeof rec.thinkingLevel !== "string" ||
+      !VALID_THINKING_LEVELS.has(rec.thinkingLevel)
+    ) {
+      throw new AgentFolderError(
+        `${where} has invalid thinkingLevel "${String(rec.thinkingLevel)}"`,
+      );
+    }
+    thinkingLevel = rec.thinkingLevel as ThinkingLevel;
+  }
+
+  let tools: readonly string[] | undefined;
+  if (rec.tools !== undefined) {
+    if (
+      !Array.isArray(rec.tools) ||
+      !rec.tools.every((t) => typeof t === "string" && t.trim().length > 0)
+    ) {
+      throw new AgentFolderError(`${where}: tools must be a list of tool names`);
+    }
+    const seen = new Set<string>();
+    const normalized: string[] = [];
+    for (const tool of rec.tools as string[]) {
+      const trimmed = tool.trim();
+      if (seen.has(trimmed)) {
+        throw new AgentFolderError(`${where}: tools names ${trimmed} twice`);
+      }
+      seen.add(trimmed);
+      normalized.push(trimmed);
+    }
+    tools = normalized;
+  }
+
+  let maxTurns: number | undefined;
+  if (rec.maxTurns !== undefined) {
+    if (
+      typeof rec.maxTurns !== "number" ||
+      !Number.isInteger(rec.maxTurns) ||
+      rec.maxTurns < 1
+    ) {
+      throw new AgentFolderError(`${where}: maxTurns must be an integer 1 or more`);
+    }
+    maxTurns = rec.maxTurns;
+  }
+
+  return {
+    ...(name !== undefined ? { name } : {}),
+    ...(description !== undefined ? { description } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+    ...(tools !== undefined ? { tools } : {}),
+    ...(maxTurns !== undefined ? { maxTurns } : {}),
+  };
+}
+
+/**
+ * Render base `AGENTS.md` instructions together with XML-tagged `<skill name="...">` sections.
+ */
+export function renderAgentInstructions(
+  instructions: string,
+  skills: readonly Pick<SkillDefinition, "name" | "content">[],
+): string {
+  if (skills.length === 0) return instructions;
+  const blocks = skills.map(
+    (skill) => `<skill name="${skill.name}">\n${skill.content.trimEnd()}\n</skill>`,
+  );
+  return `${instructions.trimEnd()}\n\n${blocks.join("\n\n")}\n`;
+}
 
 /**
  * Parse a SKILL.md document with optional YAML-style `---` frontmatter.
@@ -101,43 +250,27 @@ export async function loadAgentFolder(
   if (manifestRaw === undefined) {
     throw new AgentFolderError(`missing ${dir}/agent.json`);
   }
-  let manifest: RawAgentManifest;
+  let manifest: unknown;
   try {
-    manifest = JSON.parse(manifestRaw) as RawAgentManifest;
+    manifest = JSON.parse(manifestRaw);
   } catch (err) {
     throw new AgentFolderError(
       `invalid JSON in ${dir}/agent.json: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
 
-  const name = typeof manifest.name === "string" && manifest.name.trim() ? manifest.name.trim() : "";
+  const settings = parseAgentSettings(manifest, {
+    where: `${dir}/agent.json`,
+    requireName: false,
+    requireModel: true,
+  });
+
+  const folderName = dir.split("/").pop() ?? "";
+  const name = settings.name ?? folderName;
   if (!name) throw new AgentFolderError(`${dir}/agent.json requires a non-empty "name"`);
 
-  const provider =
-    typeof manifest.model?.provider === "string" ? manifest.model.provider.trim() : "";
-  const modelId =
-    typeof manifest.model?.modelId === "string" ? manifest.model.modelId.trim() : "";
-  if (!provider || !modelId) {
-    throw new AgentFolderError(`${dir}/agent.json requires model.provider and model.modelId`);
-  }
-  const model: ModelRef = { provider, modelId };
+  const model = settings.model!;
   assertProviderAllowed(model, policy);
-
-  const thinkingRaw = manifest.thinkingLevel ?? "medium";
-  if (typeof thinkingRaw !== "string" || !VALID_THINKING.has(thinkingRaw)) {
-    throw new AgentFolderError(
-      `${dir}/agent.json has invalid thinkingLevel "${String(thinkingRaw)}"`,
-    );
-  }
-
-  const tools = Array.isArray(manifest.tools)
-    ? manifest.tools.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
-    : [];
-
-  const maxTurns =
-    typeof manifest.maxTurns === "number" && Number.isInteger(manifest.maxTurns) && manifest.maxTurns > 0
-      ? manifest.maxTurns
-      : 12;
 
   const instructions = (await vault.readFile(`${dir}/AGENTS.md`))?.trim() ?? "";
   if (!instructions) {
@@ -158,12 +291,12 @@ export async function loadAgentFolder(
 
   return {
     name,
-    description: typeof manifest.description === "string" ? manifest.description.trim() : "",
+    description: settings.description ?? "",
     model,
-    thinkingLevel: thinkingRaw as ThinkingLevel,
+    thinkingLevel: settings.thinkingLevel ?? "medium",
     instructions,
     skills,
-    tools,
-    maxTurns,
+    tools: settings.tools ?? [],
+    maxTurns: settings.maxTurns ?? 12,
   };
 }

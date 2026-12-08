@@ -56,8 +56,8 @@ Both deployment paths run the exact same `packages/core` engine, agent folders, 
 
    ```bash
    nix develop
-   npm install
-   npm run build
+   pnpm install
+   pnpm run build
    ```
 
 2. **Configure your BYO model provider policy and credentials:**
@@ -211,8 +211,8 @@ Every host adapter mounts `createWorkspaceHandler` from `packages/core` and expo
 ## Running tests & boundary checks
 
 ```bash
-npm run typecheck
-npm test
+pnpm run typecheck
+pnpm test
 cargo test --manifest-path tui/Cargo.toml
 ```
 

@@ -41,6 +41,7 @@
             name = "agent-workspace-kit";
             packages = [
               pkgs.nodejs_24
+              pkgs.pnpm
               pkgs.rustc
               pkgs.cargo
               pkgs.clippy
@@ -51,7 +52,7 @@
               pkgs.curl
             ];
             shellHook = ''
-              echo "agent-workspace-kit devShell (Node $(node -v), Rust $(rustc --version | cut -d' ' -f2))"
+              echo "agent-workspace-kit devShell (Node $(node -v), pnpm $(pnpm -v), Rust $(rustc --version | cut -d' ' -f2))"
             '';
           };
         });

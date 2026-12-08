@@ -14,8 +14,8 @@
     }
   },
   "dependencies": {
-    "@agent-workspace-kit/core": "*",
-    "@agent-workspace-kit/model-proxy": "*"
+    "@agent-workspace-kit/core": "workspace:*",
+    "@agent-workspace-kit/model-proxy": "workspace:*"
   },
   "peerDependencies": {
     "@earendil-works/pi-durable": ">=1.5.0"

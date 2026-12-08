@@ -15,7 +15,7 @@
     }
   },
   "dependencies": {
-    "@agent-workspace-kit/core": "0.1.0"
+    "@agent-workspace-kit/core": "workspace:*"
   },
   "scripts": {
     "build": "tsc -b",

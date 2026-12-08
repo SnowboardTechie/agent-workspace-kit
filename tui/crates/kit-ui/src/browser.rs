@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Percentage of width allocated to a new right-hand `terminal-browser` split.
-const BROWSER_SPLIT_PCT: u8 = 55;
+pub(crate) const BROWSER_SPLIT_PCT: u8 = 55;
 
 /// Maximum length (in Unicode characters and display columns) for a Rex browser pane label.
 pub const MAX_PANE_LABEL_CHARS: usize = 80;
@@ -84,7 +84,7 @@ impl SplitSize {
     }
 }
 
-fn current_right_split_size(ratio_pct: u8) -> Option<SplitSize> {
+pub(crate) fn current_right_split_size(ratio_pct: u8) -> Option<SplitSize> {
     let ws = ratatui::crossterm::terminal::window_size().ok()?;
     SplitSize::for_right_split(ws.columns, ws.rows, ws.width, ws.height, ratio_pct)
 }

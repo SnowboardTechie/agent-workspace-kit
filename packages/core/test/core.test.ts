@@ -9,7 +9,10 @@ import {
   InMemoryDurableStore,
   InMemoryVaultStore,
   loadAgentFolder,
+  parseAgentSettings,
   ProviderPolicyError,
+  renderAgentInstructions,
+  VALID_THINKING_LEVELS,
   WorkspaceEngine,
   type ModelClient,
 } from "../src/index.ts";
@@ -517,4 +520,46 @@ test("loadAgentFolder normalizes agentDir via normalizeVaultPath and rejects tra
       `expected AgentFolderError for agentDir=${JSON.stringify(badDir)}`,
     );
   }
+});
+
+test("parseAgentSettings, thinking levels, and renderAgentInstructions support cross-host agent folders", async () => {
+  for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+    assert.ok(VALID_THINKING_LEVELS.has(level));
+    const parsed = parseAgentSettings({ thinkingLevel: level, tools: ["read"], maxTurns: 3 });
+    assert.equal(parsed.thinkingLevel, level);
+    assert.deepEqual(parsed.tools, ["read"]);
+    assert.equal(parsed.maxTurns, 3);
+  }
+
+  assert.throws(
+    () => parseAgentSettings({ extraKey: true }),
+    AgentFolderError,
+  );
+  assert.throws(
+    () => parseAgentSettings({ tools: ["read", "read"] }),
+    AgentFolderError,
+  );
+
+  // loadAgentFolder defaults name to directory basename when omitted in agent.json
+  const vault = new InMemoryVaultStore({
+    "agents/builder/agent.json": JSON.stringify({
+      model: { provider: "anthropic", modelId: "claude-sonnet-4-5" },
+      thinkingLevel: "xhigh",
+    }),
+    "agents/builder/AGENTS.md": "Build carefully.",
+  });
+  const loaded = await loadAgentFolder(vault, "agents/builder", {
+    allowedProviders: ["anthropic"],
+  });
+  assert.equal(loaded.name, "builder");
+  assert.equal(loaded.thinkingLevel, "xhigh");
+
+  assert.equal(renderAgentInstructions("Base prompt.", []), "Base prompt.");
+  assert.equal(
+    renderAgentInstructions("Base prompt.\n", [
+      { name: "alpha", content: "First skill.\n" },
+      { name: "beta", content: "Second skill." },
+    ]),
+    'Base prompt.\n\n<skill name="alpha">\nFirst skill.\n</skill>\n\n<skill name="beta">\nSecond skill.\n</skill>\n',
+  );
 });

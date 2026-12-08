@@ -129,7 +129,7 @@ Loaded by `loadAgentFolder(vault, agentDir, policy)` in `packages/core/src/agent
 
 - `AGENTS.md` supplies the agent's base instructions (required and non-empty).
 - Each `skills/<skill>/SKILL.md` file supports optional YAML frontmatter (`name`, `description`) plus Markdown guidance injected into the agent's system prompt.
-- `thinkingLevel` is validated against `"off" | "low" | "medium" | "high"` (default `"medium"`), and `maxTurns` defaults to `12`.
+- `thinkingLevel` is validated against `"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"` (default `"medium"`), `parseAgentSettings` validates optional `agent.json` overrides, `renderAgentInstructions` formats skills as `<skill name="...">` sections, and `maxTurns` defaults to `12`.
 
 ### Code-enforced `allowedProviders`
 
@@ -210,6 +210,7 @@ Use this matrix to pick the right deployment topology for your team or contract:
 | **Model credentials** | In-process TCP loopback `packages/model-proxy` (`127.0.0.1`) by default — keeps keys out of prompts, vault drafts, TUI state, and child processes (run standalone outside a VM for OS-process isolation); `redirect: "manual"` + `3xx` refusal | Standalone host-side `packages/model-proxy` outside VM; guest VM receives zero raw keys | Worker secrets (`wrangler secret put`) inside trusted DO boundary; `redirect: "manual"` + `3xx` refusal on outbound model & vault clients |
 | **Model transports supported** | HTTP API providers, local Ollama, or local CLI-backed harnesses | HTTP API providers, local GPU/Ollama, or host-proxied providers | HTTP model providers only (API keys or external enterprise proxy) |
 | **Multi-user team access** | Single developer (`127.0.0.1` or `0600` Unix socket `--socket` + local `unix://` Rex host) | Small team over private mesh VPN (e.g., Tailscale identity + remote Rex host / chat / voice) | Team-wide over HTTPS (`--api-url https://<worker>`) with fail-closed Bearer `OPERATOR_TOKEN` (plus optional Cloudflare Access Zero Trust layer in front of the Worker) |
+| **Shared kit consumption** | Uses `@agent-workspace-kit/core`, `packages/model-proxy`, `adapters/local`, and `kit-ui` directly | Uses `@agent-workspace-kit/core` (agent-folder parser, `ProviderPolicy`, gate model) + `kit-ui` (Rex launcher, Markdown, OSC 7501, sanitization) on top of native Pi Durable + VMs + domain TUIs | Uses `@agent-workspace-kit/core` + `adapters/cloudflare-do` alongside the local `kit-ui` / `workspace-tui` client |
 | **Security isolation** | In-process credential separation & code-enforced write gates; **no OS/process memory sandbox** for local tools | Strong VM + OS-process credential isolation + network egress + host-proxy boundary (safe for autonomous untrusted code builds/tests) | V8 isolate boundary; fail-closed `OPERATOR_TOKEN` auth; no host filesystem or local shell to leak |
 | **Operational overhead** | Lowest (`nix develop`, zero root/admin setup) | Highest (VM lifecycle, host proxies, monitoring, backups) | Low (single `wrangler deploy`, zero servers to patch) |
 | **Best fit** | Individual engineers trying the pattern on a work MacBook Pro | Power users & teams running 24/7 code-executing agents, chat bots, and voice | Distributed teams wanting shared PR/API workspaces without managing a box |

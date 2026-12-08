@@ -45,7 +45,7 @@ Runs `@agent-workspace-kit/core` natively inside Cloudflare Workers and SQLite-b
 3. Build the workspace and start Wrangler locally:
 
    ```bash
-   npm run build --prefix ../..
+   pnpm --dir ../.. run build
    npx wrangler dev
    ```
 
@@ -123,8 +123,8 @@ scripts/workspace-rex-host.sh start --remote https://<worker-url>/workspaces/tea
 
 ```bash
 # Typecheck
-npm run typecheck
+pnpm run typecheck
 
 # Run full simulated DO storage, eviction, alarm, auth, model-client, GitHub vault, and HTTP/SSE tests
-npm test
+pnpm test
 ```
