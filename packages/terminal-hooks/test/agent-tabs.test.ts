@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -1258,6 +1258,89 @@ test("re-opening a retired tab or a dismissed older revision starts a fresh conv
     const rec = h.state().records["pr:7"]!;
     assert.equal(rec.revision, "r2");
     assert.notEqual(rec.sessionRef, oldRef);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("an unreadable state.lock (a directory) times out promptly instead of spinning", async () => {
+  const h = setup();
+  try {
+    mkdirSync(path.join(h.opts.stateDir, "state.lock"), { recursive: true });
+    const started = Date.now();
+    await assert.rejects(
+      reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:1")], lockTimeoutMs: 120 }),
+      /locked by pid unknown/,
+    );
+    assert.ok(Date.now() - started < 3_000, "must reject soon after the lock timeout");
+    assert.equal(h.fake.sessions.length, 0, "nothing may run without the lock");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("an unreadable state.lock (mode 000) times out promptly instead of spinning", async (t) => {
+  if (process.getuid?.() === 0) {
+    t.skip("root can read mode-000 files");
+    return;
+  }
+  const h = setup();
+  const lockPath = path.join(h.opts.stateDir, "state.lock");
+  try {
+    mkdirSync(h.opts.stateDir, { recursive: true, mode: 0o700 });
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, acquiredAtMs: Date.now() }), { mode: 0o000 });
+    chmodSync(lockPath, 0o000);
+    const started = Date.now();
+    await assert.rejects(
+      reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:1")], lockTimeoutMs: 120 }),
+      /locked by pid unknown/,
+    );
+    assert.ok(Date.now() - started < 3_000, "must reject soon after the lock timeout");
+    assert.equal(h.fake.sessions.length, 0);
+  } finally {
+    try {
+      chmodSync(lockPath, 0o600);
+    } catch {
+      // already gone
+    }
+    h.cleanup();
+  }
+});
+
+test("openWorkspaceAgentTab does not retry an open that already failed in its pass", async () => {
+  const h = setup();
+  try {
+    h.fake.failOn = (args) => args.includes("window") && args.includes("new");
+    await assert.rejects(
+      openWorkspaceAgentTab({ ...h.opts, candidate: candidate("pr:3") }),
+      /could not open pr:3: fake rex failure/,
+    );
+    assert.equal(h.fake.calls.filter((c) => c.includes("window") && c.includes("new")).length, 1);
+    assert.ok(!existsSync(path.join(h.opts.stateDir, "state.lock")), "lock must be released");
+
+    // The seeded conversation is kept, so the next open resumes it.
+    const kept = h.state().records["pr:3"]!;
+    assert.equal(kept.windowId, undefined);
+    assert.ok(kept.sessionRef);
+    h.fake.failOn = undefined;
+    const result = await openWorkspaceAgentTab({ ...h.opts, candidate: candidate("pr:3") });
+    assert.equal(result.outcome, "opened");
+    assert.equal(h.state().records["pr:3"]!.sessionRef, kept.sessionRef);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("a failed briefing refresh during open still focuses the previous live tab", async () => {
+  const h = setup();
+  try {
+    await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:4")] });
+    const before = h.state().records["pr:4"]!;
+    h.fake.failOn = (args) => args.includes("window") && args.includes("close");
+    const result = await openWorkspaceAgentTab({ ...h.opts, candidate: candidate("pr:4", { revision: "r2" }) });
+    assert.equal(result.outcome, "focused");
+    assert.equal(result.windowId, before.windowId);
+    assert.equal(h.fake.calls.filter((c) => c.includes("window") && c.includes("new")).length, 1);
   } finally {
     h.cleanup();
   }

@@ -558,3 +558,37 @@ test("liveSessionId null (sibling session gone) is a restart and clears the reco
   assert.equal(fresh.restarted, false);
   assert.deepEqual(fresh.actions, []);
 });
+
+test("an item in both candidates and retireItemIds never spawns in that pass", () => {
+  const fresh = run({
+    state: createInitialAgentTabState("Agent Tabs", NOW),
+    candidates: [candidate("a"), candidate("b")],
+    retireItemIds: ["a"],
+  });
+  assert.deepEqual(
+    fresh.actions.map((a) => [a.type, a.itemId]),
+    [["spawn", "b"]],
+  );
+  assert.equal(fresh.nextState.records.a, undefined);
+
+  const reopened = run({
+    state: stateWith([record("c", { status: "dismissed", windowId: undefined })]),
+    candidates: [candidate("c", { revision: "r2" })],
+    retireItemIds: ["c"],
+  });
+  assert.deepEqual(reopened.actions, []);
+  assert.equal(reopened.nextState.records.c?.status, "dismissed");
+});
+
+test("a manually closed tab with a newer revision and an explicit retire is only dismissed", () => {
+  const result = run({
+    state: stateWith([record("a")]),
+    candidates: [candidate("a", { revision: "r2" })],
+    liveWindows: [],
+    retireItemIds: ["a"],
+    interactions: { a: "untouched" },
+  });
+  assert.deepEqual(result.actions, [{ type: "mark_dismissed", itemId: "a", revision: "r1", windowId: "window:a" }]);
+  assert.equal(result.nextState.records.a?.status, "dismissed");
+  assert.equal(result.nextState.records.a?.revision, "r1");
+});

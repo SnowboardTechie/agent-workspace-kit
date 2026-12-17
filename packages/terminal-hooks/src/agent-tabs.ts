@@ -309,12 +309,20 @@ async function acquireStateLock(
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
+    // An unreadable lock (a directory, no permission, or released between open and read) falls
+    // through to the deadline check and poll below, so this loop always yields and terminates.
     const held = readLock(lockPath);
-    if (held === undefined) continue; // released between our open and read
-    if (lockIsStale(held, staleMs) && reclaimStaleStateLock(stateDir, held.raw, staleMs)) continue;
+    if (
+      held !== undefined &&
+      lockIsStale(held, staleMs) &&
+      reclaimStaleStateLock(stateDir, held.raw, staleMs) &&
+      Date.now() < deadline
+    ) {
+      continue;
+    }
     if (Date.now() >= deadline) {
       throw new Error(
-        `Agent Tabs state ${stateDir} is locked by pid ${held.content?.pid ?? "unknown"}; try again later`,
+        `Agent Tabs state ${stateDir} is locked by pid ${held?.content?.pid ?? "unknown"}; try again later`,
       );
     }
     await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS));
@@ -739,6 +747,17 @@ export async function openWorkspaceAgentTab(
       } catch (error) {
         ctx.errors.push({ itemId, action: "open", message: message(error) });
       }
+    }
+
+    // The pass already tried to open this item with focus and failed: report that rather than
+    // trying again (which would double the wait and risk a duplicate window).
+    const failedInPass = ctx.errors.find(
+      (e) =>
+        e.itemId === itemId &&
+        (e.action === "spawn" || e.action === "resume" || e.action === "refresh_briefing"),
+    );
+    if (failedInPass) {
+      throw new Error(`openWorkspaceAgentTab: could not open ${itemId}: ${failedInPass.message}`);
     }
 
     // Re-open the operator's existing conversation when there is one: any active record (including

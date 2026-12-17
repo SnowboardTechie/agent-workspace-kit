@@ -304,7 +304,9 @@ export function reconcileAgentTabs(input: ReconcileInput): ReconcileResult {
   for (const itemId of itemIds) {
     let record = getOwn(state.records, itemId);
     const candidate = candidates.get(itemId);
-    const openCandidate = candidate !== undefined && isOpenAt(candidate, nowMs) ? candidate : undefined;
+    // An item the caller asked to retire never opens or re-opens in the same pass.
+    const openCandidate =
+      candidate !== undefined && !retireNow.has(itemId) && isOpenAt(candidate, nowMs) ? candidate : undefined;
     const observed = getOwn(interactions, itemId);
     const interaction: InteractionState | "unobserved" = observed ?? "unobserved";
     const untouched = observed === "untouched";
@@ -334,7 +336,7 @@ export function reconcileAgentTabs(input: ReconcileInput): ReconcileResult {
         const explicitRetire = retireNow.has(itemId);
 
         // 2. Revision refresh for untouched tabs (preferred over expiry when a fresh revision is open).
-        if (newRevision && untouched && !explicitRetire) {
+        if (newRevision && untouched) {
           actions.push({
             type: "refresh_briefing",
             itemId,
