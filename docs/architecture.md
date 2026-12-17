@@ -198,6 +198,20 @@ Laptops close for the night or weekend; cloud pollers occasionally recover from 
 
 ---
 
+## Agent Tabs: one seeded conversation per work item
+
+Agent Tabs give an operator one ready-to-use coding-agent conversation per work item (a pull request to review, a meeting to prepare for, a returned document), each in its own terminal tab, already holding a Markdown briefing.
+
+- **Sibling Rex session.** Tabs open in a dedicated session (for example `Agent Tabs`) on the same Rex server as the workspace TUI session, so the TUI's own tabs are never touched. `kit-ui`'s `Launcher::focus_tab_in_session` / `new_command_tab_in_session` let a TUI hotkey focus or open a tab there.
+- **Zero-token briefing seeding.** The built-in Pi adapter writes a Pi v3 session `.jsonl` whose only conversation entry is a displayed `custom_message` holding the briefing, then opens it with `pi --session <file>`. The briefing is on screen immediately; no model call happens until the operator types.
+- **Pure planner, thin host runner.** `reconcileAgentTabs` (`@agent-workspace-kit/core`) is a deterministic function of the previous state, the current candidates, the live windows, the live server instance ID, and per-tab interaction observations. It returns ordered actions (`spawn`, `resume`, `refresh_briefing`, `retire`, `mark_dismissed`, `noop`) plus the next state. `reconcileWorkspaceAgentTabs` / `openWorkspaceAgentTab` (`@agent-workspace-kit/terminal-hooks`) perform those actions through a structured Rex JSON client (`--autostart=false`, optional `-S <server>`) and persist `state.json`, briefings, and seeded sessions atomically in a private `0700` directory.
+- **Pluggable harness.** A `HarnessAdapter` (`prepareLaunch`, `resumeCommand`, optional `discoverSessionRef`, `inspectInteraction`) is the only harness-specific code. `createPiHarnessAdapter()` ships in the box; another harness needs one small adapter.
+- **Restart recovery.** `scripts/workspace-rex-host.sh` runs its server with `--restore=false`. When the recorded server instance ID (or sibling session ID) changes, the planner treats missing windows as a restart, not as the operator closing them, and resumes every active conversation from its recorded session file. `--agent-tabs-hook <CMD>` / `AGENT_TABS_RECONCILE_CMD` runs the workspace's reconcile command detached and non-fatally at the end of bootstrap so this happens as soon as the host comes back.
+- **Manual close is remembered.** Within one server instance, a tab whose window disappeared is marked `dismissed` for its revision and is not reopened until the item arrives with a different `revision` (or the operator opens it explicitly).
+- **Fail-closed retirement.** Expired (or explicitly retired) tabs are closed only when the harness reports them `untouched`. `interacted`, `unknown` (missing or malformed transcript), or unobserved tabs stay open. A new revision likewise replaces only an untouched tab; an interacted conversation is never disturbed.
+
+---
+
 ## Host architecture tradeoff comparison
 
 Use this matrix to pick the right deployment topology for your team or contract:

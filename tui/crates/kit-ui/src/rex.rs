@@ -146,6 +146,77 @@ impl Launcher {
         })
     }
 
+    fn rex_and_server(&self) -> Result<(&Path, &str), String> {
+        let rex = self
+            .rex
+            .as_deref()
+            .ok_or("rex not found: set --rex-bin or REX_BIN")?;
+        let server = self
+            .context
+            .server
+            .as_deref()
+            .ok_or("REX_SERVER unset: cannot target a sibling Rex session")?;
+        Ok((rex, server))
+    }
+
+    /// Build a command focusing a named tab in another session on this Rex server (for example a
+    /// sibling Agent Tabs session beside the TUI session).
+    pub fn focus_tab_in_session(&self, session: &str, title: &str) -> Result<Invocation, String> {
+        let safe_session = checked_tab_title(session)?;
+        let safe_title = checked_tab_title(title)?;
+        let (rex, server) = self.rex_and_server()?;
+        Ok(Invocation::new(
+            rex,
+            &[
+                "--autostart=false",
+                "-S",
+                server,
+                "window",
+                "focus",
+                "-s",
+                &safe_session,
+                &safe_title,
+            ],
+        ))
+    }
+
+    /// Build a command opening a named tab running `command` in `dir` in another session on this
+    /// Rex server. `focus: false` leaves the session's active window unchanged.
+    pub fn new_command_tab_in_session(
+        &self,
+        session: &str,
+        title: &str,
+        dir: &Path,
+        command: &[&str],
+        focus: bool,
+    ) -> Result<Invocation, String> {
+        if command.is_empty() {
+            return Err("new_command_tab_in_session requires a non-empty command".into());
+        }
+        let safe_session = checked_tab_title(session)?;
+        let safe_title = checked_tab_title(title)?;
+        let (rex, server) = self.rex_and_server()?;
+        let mut args: Vec<String> = vec![
+            "--autostart=false".into(),
+            "-S".into(),
+            server.into(),
+            "window".into(),
+            "new".into(),
+            "-s".into(),
+            safe_session,
+            safe_title,
+            format!("--cwd={}", dir.to_string_lossy()),
+            format!("--focus={focus}"),
+            "--keep-open".into(),
+            "--".into(),
+        ];
+        args.extend(command.iter().map(|s| (*s).to_string()));
+        Ok(Invocation {
+            program: rex.to_path_buf(),
+            args,
+        })
+    }
+
     /// Build a command opening a named `pi` tab in this Rex session.
     pub fn new_pi_tab_named(&self, title: &str, dir: &Path) -> Result<Invocation, String> {
         self.new_command_tab(title, dir, &["pi"])
@@ -367,6 +438,89 @@ mod tests {
             .is_err());
         assert!(launcher()
             .new_command_tab("\x1b   ", Path::new("/tmp/repo"), &["pi"])
+            .is_err());
+    }
+
+    #[test]
+    fn sibling_session_focus_and_new_tab_target_the_named_session() {
+        let focus = launcher()
+            .focus_tab_in_session("Agent Tabs", "Review\u{202E} #9")
+            .unwrap();
+        assert_eq!(focus.program, PathBuf::from("/opt/rex"));
+        assert_eq!(
+            focus.args,
+            [
+                "--autostart=false",
+                "-S",
+                "unix:///tmp/workspace-rex/server.sock",
+                "window",
+                "focus",
+                "-s",
+                "Agent Tabs",
+                "Review #9",
+            ]
+        );
+
+        let background = launcher()
+            .new_command_tab_in_session(
+                "Agent Tabs",
+                "Prep standup",
+                Path::new("/tmp/repo"),
+                &["pi", "--session", "/tmp/s.jsonl"],
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            background.args,
+            [
+                "--autostart=false",
+                "-S",
+                "unix:///tmp/workspace-rex/server.sock",
+                "window",
+                "new",
+                "-s",
+                "Agent Tabs",
+                "Prep standup",
+                "--cwd=/tmp/repo",
+                "--focus=false",
+                "--keep-open",
+                "--",
+                "pi",
+                "--session",
+                "/tmp/s.jsonl",
+            ]
+        );
+
+        let focused = launcher()
+            .new_command_tab_in_session("Agent Tabs", "Prep", Path::new("/tmp"), &["pi"], true)
+            .unwrap();
+        assert!(focused.args.contains(&"--focus=true".to_string()));
+        assert!(!focused.args.contains(&"--focus=false".to_string()));
+
+        // Works without REX_BLOCK: sibling sessions only need the server.
+        let mut no_block = launcher();
+        no_block.context.block = None;
+        assert!(no_block.focus_tab_in_session("Agent Tabs", "Prep").is_ok());
+        let mut no_server = launcher();
+        no_server.context.server = None;
+        assert!(no_server.focus_tab_in_session("Agent Tabs", "Prep").is_err());
+    }
+
+    #[test]
+    fn sibling_session_helpers_reject_flag_like_or_empty_names() {
+        let l = launcher();
+        assert!(l.focus_tab_in_session("-s", "Prep").is_err());
+        assert!(l.focus_tab_in_session("--help", "Prep").is_err());
+        assert!(l.focus_tab_in_session("Agent Tabs", "-x").is_err());
+        assert!(l.focus_tab_in_session("\x1b  ", "Prep").is_err());
+        assert!(l
+            .new_command_tab_in_session("--server", "Prep", Path::new("/tmp"), &["pi"], false)
+            .is_err());
+        assert!(l
+            .new_command_tab_in_session("Agent Tabs", "-c", Path::new("/tmp"), &["pi"], false)
+            .is_err());
+        assert!(l
+            .new_command_tab_in_session("Agent Tabs", "Prep", Path::new("/tmp"), &[], true)
             .is_err());
     }
 

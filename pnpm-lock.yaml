@@ -42,7 +42,11 @@ importers:
         specifier: workspace:*
         version: link:../core
 
-  packages/terminal-hooks: {}
+  packages/terminal-hooks:
+    dependencies:
+      '@agent-workspace-kit/core':
+        specifier: workspace:^
+        version: link:../core
 
 packages:
 

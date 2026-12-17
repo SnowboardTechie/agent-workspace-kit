@@ -483,3 +483,112 @@ test("workspace-rex-host.sh foreground run writes 0600 token file and cleans it 
     h.cleanup();
   }
 });
+
+function makeHookScript(dir: string, name: string): { hook: string; marker: string } {
+  const hook = path.join(dir, name);
+  const marker = path.join(dir, `${name}.calls`);
+  writeFileSync(
+    hook,
+    `#!/bin/sh\nprintf '%s|%s|%s\\n' "$REX_SERVER" "$AGENT_TABS_WORKSPACE" "$#" >> ${JSON.stringify(marker)}\n`,
+    "utf8",
+  );
+  chmodSync(hook, 0o755);
+  return { hook, marker };
+}
+
+async function waitForLines(file: string, count: number, timeoutMs = 5000): Promise<string[]> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(file)) {
+      const lines = readFileSync(file, "utf8").trim().split("\n").filter(Boolean);
+      if (lines.length >= count) return lines;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`timed out waiting for ${count} line(s) in ${file}`);
+}
+
+test("workspace-rex-host.sh runs the Agent Tabs hook after bootstrap for new and existing sessions", async () => {
+  const h = makeFakeRexHarness();
+  try {
+    const { hook, marker } = makeHookScript(h.dir, "reconcile-agent-tabs");
+    const env = { ...h.env, AGENT_TABS_RECONCILE_CMD: hook };
+
+    // Fresh host: session is created, then the hook runs with the host's server address.
+    const start = spawnSync(HOST_SCRIPT, ["start"], { env, encoding: "utf8" });
+    assert.equal(start.status, 0, start.stderr);
+    assert.match(start.stdout, /tabs Items, Gates, Feed/);
+    assert.match(start.stdout, /agent tabs hook started/);
+    const first = await waitForLines(marker, 1);
+    assert.equal(first[0], `unix://${path.join(h.stateDir, "server.sock")}|Workspace|0`);
+
+    // Existing session: bootstrap skips tab creation but still runs the hook.
+    const again = spawnSync(HOST_SCRIPT, ["start"], { env, encoding: "utf8" });
+    assert.equal(again.status, 0, again.stderr);
+    assert.match(again.stdout, /already exists/);
+    assert.match(again.stdout, /agent tabs hook started/);
+    await waitForLines(marker, 2);
+    assert.ok(existsSync(path.join(h.stateDir, "agent-tabs-hook.log")));
+
+    // The hook path never appears in rex argv.
+    assert.ok(!JSON.stringify(readCalls(h.logFile)).includes(hook));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("workspace-rex-host.sh --agent-tabs-hook flag overrides env and bad hooks are non-fatal", async () => {
+  const h = makeFakeRexHarness();
+  try {
+    const fromEnv = makeHookScript(h.dir, "env-hook");
+    const fromFlag = makeHookScript(h.dir, "flag-hook");
+    const start = spawnSync(HOST_SCRIPT, ["start", `--agent-tabs-hook=${fromFlag.hook}`], {
+      env: { ...h.env, AGENT_TABS_RECONCILE_CMD: fromEnv.hook },
+      encoding: "utf8",
+    });
+    assert.equal(start.status, 0, start.stderr);
+    await waitForLines(fromFlag.marker, 1);
+    assert.ok(!existsSync(fromEnv.marker), "flag must override AGENT_TABS_RECONCILE_CMD");
+
+    // Missing hook: warning on stderr, exit 0.
+    const missing = spawnSync(HOST_SCRIPT, ["start", "--agent-tabs-hook", path.join(h.dir, "nope")], {
+      env: h.env,
+      encoding: "utf8",
+    });
+    assert.equal(missing.status, 0, missing.stderr);
+    assert.match(missing.stderr, /not an executable file, skipping/);
+
+    // Non-executable hook: warning, exit 0, never run.
+    const plain = path.join(h.dir, "not-exec.sh");
+    writeFileSync(plain, "#!/bin/sh\ntouch should-not-exist\n", { mode: 0o644 });
+    const notExec = spawnSync(HOST_SCRIPT, ["start"], {
+      env: { ...h.env, AGENT_TABS_RECONCILE_CMD: plain },
+      encoding: "utf8",
+    });
+    assert.equal(notExec.status, 0, notExec.stderr);
+    assert.match(notExec.stderr, /not an executable file, skipping/);
+
+    // A failing hook does not fail bootstrap.
+    const failing = path.join(h.dir, "failing-hook");
+    writeFileSync(failing, "#!/bin/sh\nexit 7\n", "utf8");
+    chmodSync(failing, 0o755);
+    const withFailing = spawnSync(HOST_SCRIPT, ["start", "--agent-tabs-hook", failing], {
+      env: h.env,
+      encoding: "utf8",
+    });
+    assert.equal(withFailing.status, 0, withFailing.stderr);
+
+    // No hook configured: no hook output at all.
+    const none = spawnSync(HOST_SCRIPT, ["start"], { env: h.env, encoding: "utf8" });
+    assert.equal(none.status, 0, none.stderr);
+    assert.ok(!none.stdout.includes("agent tabs hook"));
+    assert.ok(!none.stderr.includes("agent tabs hook"));
+
+    assert.throws(() => {
+      const r = spawnSync(HOST_SCRIPT, ["start", "--agent-tabs-hook"], { env: h.env, encoding: "utf8" });
+      if (r.status !== 0) throw new Error(r.stderr);
+    }, /requires a value/);
+  } finally {
+    h.cleanup();
+  }
+});

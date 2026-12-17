@@ -26,7 +26,7 @@ Teams adopt AI workflows under different constraints: one engineer wants lightwe
 | **Local host adapter** | [`adapters/local`](adapters/local) | MacBook Pro / Linux host backed by Pi Durable + SQLite, Git/filesystem vault, loopback TCP or `0600` Unix socket (`--socket`) API server, and wake-safe polling (`scripts/poll-prs.sh`). Requires no root, `nix-darwin`, firewall edits, or VPN. |
 | **Cloudflare DO adapter** | [`adapters/cloudflare-do`](adapters/cloudflare-do) | Native Cloudflare Workers + Durable Objects host using DO transactional storage, DO alarms for scheduled wakeups, fail-closed `OPERATOR_TOKEN` auth, and Worker secrets. |
 | **Stateless Rust TUI** | [`tui/`](tui) | Lightweight `ratatui` operator TUI (`workspace-tui`) consuming the workspace HTTP/SSE API (`--api-url`), reading tokens via `WORKSPACE_API_TOKEN` or `--token-file`, emitting OSC 7501 Program Activity updates, and sanitizing BiDi/control characters. |
-| **Terminal hooks** | [`packages/terminal-hooks`](packages/terminal-hooks) | Thin launch, attach, and notification hooks making the same TUI work cleanly in **Rex**, **Herdr**, Ghostty, tmux, or any plain terminal. |
+| **Terminal hooks** | [`packages/terminal-hooks`](packages/terminal-hooks) | Thin launch, attach, and notification hooks making the same TUI work cleanly in **Rex**, **Herdr**, Ghostty, tmux, or any plain terminal, plus the Agent Tabs host runner (Rex JSON client, Pi briefing sessions, pluggable `HarnessAdapter`). |
 | **Reference workspace** | [`examples/pr-review-workspace`](examples/pr-review-workspace) | Complete sample workspace with a Markdown vault, plain-file agent folder (`agent.json`, `AGENTS.md`, `skills/*/SKILL.md`), and shadow-mode PR review gates. |
 
 Supporting files:
@@ -188,6 +188,50 @@ Deploy a persistent, team-accessible workspace to your own Cloudflare account wi
 
 ---
 
+## Agent Tabs
+
+Agent Tabs open one coding-agent conversation per work item in a sibling Rex session beside the workspace TUI session, each seeded with a Markdown briefing at zero model-token cost:
+
+```ts
+import {
+  createPiHarnessAdapter,
+  createRexTabsClient,
+  openWorkspaceAgentTab,
+  reconcileWorkspaceAgentTabs,
+} from "@agent-workspace-kit/terminal-hooks";
+
+const runner = {
+  stateDir: `${process.env.HOME}/.local/state/my-workspace/agent-tabs`, // 0700, host-only
+  sessionLabel: "Agent Tabs",
+  rex: createRexTabsClient({ server: process.env.REX_SERVER }),
+  harness: createPiHarnessAdapter(), // or your own HarnessAdapter
+};
+
+// Run on a timer and from the Rex host's --agent-tabs-hook:
+await reconcileWorkspaceAgentTabs({
+  ...runner,
+  candidates: [
+    {
+      itemId: "pr:42",
+      kind: "pr",
+      revision: headSha,
+      title: "Review PR 42",
+      tabLabel: "PR 42",
+      briefingMarkdown,
+      cwd: repoDir,
+      expiresAtMs: mergedAtMs,
+    },
+  ],
+});
+
+// From a TUI hotkey: focus the live tab, or open it now.
+await openWorkspaceAgentTab({ ...runner, candidate });
+```
+
+The planner (`reconcileAgentTabs` in `@agent-workspace-kit/core`) is pure: it resumes every open conversation after a Rex server restart, remembers tabs the operator closed until the item's `revision` changes, refreshes untouched tabs when a new revision arrives, and retires expired tabs only when they are known to be untouched (interacted or unreadable conversations always stay open). Start the Rex host with `--agent-tabs-hook /path/to/reconcile` (or `AGENT_TABS_RECONCILE_CMD`) to reconcile right after bootstrap. See [Agent Tabs in `docs/architecture.md`](docs/architecture.md#agent-tabs-one-seeded-conversation-per-work-item).
+
+---
+
 ## Workspace HTTP/SSE API
 
 Every host adapter mounts `createWorkspaceHandler` from `packages/core` and exposes the same contract:
@@ -222,7 +266,7 @@ cargo test --manifest-path tui/Cargo.toml
 
 ## Documentation
 
-- [**Architecture (`docs/architecture.md`)**](docs/architecture.md) — Layered system diagram, why durable execution is an abstraction, plain-file agent folders, shadow-mode write gates, sleep/wake catch-up mechanics, and a local vs. sandboxed VM vs. Cloudflare DO comparison.
+- [**Architecture (`docs/architecture.md`)**](docs/architecture.md) — Layered system diagram, why durable execution is an abstraction, plain-file agent folders, shadow-mode write gates, sleep/wake catch-up mechanics, Agent Tabs, and a local vs. sandboxed VM vs. Cloudflare DO comparison.
 - [**Security & Threat Model (`docs/security.md`)**](docs/security.md) — Explicit trust-boundary matrix across laptop, sandboxed VM + host proxies, and Cloudflare DO; honest scope of user-space laptop isolation; untrusted PR / prompt-injection defenses; enterprise adoption checklist.
 - [**Always-On Bots & Voice (`docs/always-on-bots-and-voice.md`)**](docs/always-on-bots-and-voice.md) — For teams running a 24/7 host: how to layer conversational chat bridges and real-time voice (WebRTC + local STT/TTS) on top of the exact same HTTP/SSE API and vault seam while keeping operational noise in Rex.
 

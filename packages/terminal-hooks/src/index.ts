@@ -2,6 +2,12 @@ import { spawnSync } from "node:child_process";
 import { accessSync, constants as fsConstants } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { validateLabel } from "./labels.ts";
+
+export { validateLabel } from "./labels.ts";
+export * from "./rex-tabs.ts";
+export * from "./pi-session.ts";
+export * from "./agent-tabs.ts";
 
 export type SessionBackend = "rex" | "herdr" | "plain";
 export type BackendSelection = SessionBackend | "auto";
@@ -134,26 +140,6 @@ export function shellQuote(token: string): string {
 export function formatShellCommand(parts: readonly string[], cwd?: string): string {
   const cmd = parts.map(shellQuote).join(" ");
   return cwd ? `cd ${shellQuote(cwd)} && ${cmd}` : cmd;
-}
-
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
-
-/**
- * Validate a session label or window title against flag injection (leading `-`) and
- * control/newline characters before passing it to any terminal multiplexer CLI.
- */
-export function validateLabel(kind: "session" | "window", raw: string): string {
-  if (CONTROL_CHAR_RE.test(raw)) {
-    throw new Error(`Invalid ${kind} label: must not contain control characters or newlines`);
-  }
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) {
-    throw new Error(`Invalid ${kind} label: must not be empty`);
-  }
-  if (trimmed.startsWith("-")) {
-    throw new Error(`Invalid ${kind} label "${trimmed}": must not start with "-"`);
-  }
-  return trimmed;
 }
 
 /**

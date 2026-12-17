@@ -26,12 +26,15 @@
 #   --state-dir <DIR>                State & socket dir (default: ~/.local/state/agent-workspace-kit/rex-host)
 #   --tui-bin <PATH>                 Path to workspace-tui binary (env: WORKSPACE_TUI)
 #   --rex-bin <PATH>                 Path to rex binary (env: REX_BIN)
+#   --agent-tabs-hook <CMD>          Executable run detached after bootstrap to reconcile the sibling
+#                                    Agent Tabs session (env: AGENT_TABS_RECONCILE_CMD)
 #   --apply                          Execute `rex hosts add` during `register`
 #   -h, --help                       Show this help
 #
 # Environment:
 #   WORKSPACE_API_URL, WORKSPACE_API_TOKEN, WORKSPACE_API_TOKEN_FILE, WORKSPACE_TUI_OSC7501,
-#   WORKSPACE_TUI, WORKSPACE_NAME, STATE_DIR, TAILSCALE_HOSTNAME, TAILNET, REX_BIN, REX_BIN_DIR
+#   WORKSPACE_TUI, WORKSPACE_NAME, STATE_DIR, TAILSCALE_HOSTNAME, TAILNET, REX_BIN, REX_BIN_DIR,
+#   AGENT_TABS_RECONCILE_CMD
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -46,13 +49,14 @@ EFFECTIVE_TOKEN_FILE=""
 MANAGED_TOKEN_FILE=""
 TUI_BIN_OVERRIDE="${WORKSPACE_TUI:-}"
 REX_BIN_OVERRIDE="${REX_BIN:-}"
+AGENT_TABS_HOOK="${AGENT_TABS_RECONCILE_CMD:-}"
 USE_TAILSCALE=0
 APPLY_REGISTER=0
 TAB_ENV=()
 SERVER_RUN_ARGS=()
 
 usage() {
-	sed -n '2,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+	sed -n '2,37p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -197,7 +201,31 @@ build_tab_env() {
 	fi
 }
 
+# Run the Agent Tabs reconcile hook detached and non-fatally, so a restarted host (which runs with
+# --restore=false) re-opens its sibling Agent Tabs session right away. The hook is a single
+# executable path (no shell evaluation); it gets REX_SERVER and AGENT_TABS_WORKSPACE.
+run_agent_tabs_hook() {
+	local hook="$AGENT_TABS_HOOK"
+	[[ -n "${hook//[[:space:]]/}" ]] || return 0
+	if [[ ! -f "$hook" || ! -x "$hook" ]]; then
+		echo "workspace-rex-host: agent tabs hook is not an executable file, skipping: ${hook}" >&2
+		return 0
+	fi
+	local hook_log="${STATE_DIR}/agent-tabs-hook.log"
+	(
+		REX_SERVER="$SERVER" AGENT_TABS_WORKSPACE="$SESSION_LABEL" \
+			nohup "$hook" </dev/null >>"$hook_log" 2>&1 &
+	) || echo "workspace-rex-host: failed to start agent tabs hook ${hook}" >&2
+	echo "agent tabs hook started: ${hook} (log: ${hook_log})"
+	return 0
+}
+
 bootstrap() {
+	bootstrap_session
+	run_agent_tabs_hook
+}
+
+bootstrap_session() {
 	local tui
 	tui="$(find_tui)"
 	if session_exists "$SESSION_LABEL"; then
@@ -452,6 +480,15 @@ parse_cli() {
 			;;
 		--rex-bin=*)
 			REX_BIN_OVERRIDE="${1#*=}"
+			shift
+			;;
+		--agent-tabs-hook)
+			[[ $# -ge 2 ]] || die "--agent-tabs-hook requires a value"
+			AGENT_TABS_HOOK="$2"
+			shift 2
+			;;
+		--agent-tabs-hook=*)
+			AGENT_TABS_HOOK="${1#*=}"
 			shift
 			;;
 		--apply)
