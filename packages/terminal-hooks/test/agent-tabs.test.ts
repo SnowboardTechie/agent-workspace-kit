@@ -13,6 +13,7 @@ import {
   openWorkspaceAgentTab,
   parseRexSessionList,
   parseRexSessionWindows,
+  reclaimStaleStateLock,
   reconcileWorkspaceAgentTabs,
   resolveInside,
   safeFileStem,
@@ -377,7 +378,6 @@ test("rex client passes --autostart=false and -S, and parses whoami, session ls,
     "--cwd=/work",
     "--focus=false",
     "--keep-open",
-    "--shell=none",
     "--json",
     "--",
     "env",
@@ -819,7 +819,7 @@ test("custom harness adapters plug in, and inspection errors fail closed", async
 });
 
 // ---------------------------------------------------------------------------------------------
-// Correction 1 regressions
+// Locking, recovery, and edge-case regressions
 // ---------------------------------------------------------------------------------------------
 
 test("renaming the sibling session label resumes active tabs instead of dismissing them", async () => {
@@ -901,7 +901,7 @@ test("a stale state.lock from a dead process is reclaimed, and a live one times 
     assert.ok(!existsSync(lockPath));
 
     // Old lock held by a live PID: reclaimed by age.
-    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, acquiredAtMs: Date.now() - 120_000, token: "old" }));
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, acquiredAtMs: Date.now() - 600_000, token: "old" }));
     await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:1")] });
     assert.ok(!existsSync(lockPath));
 
@@ -999,6 +999,179 @@ test("prototype-named item IDs survive the host runner and persisted state", asy
     const again = await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("toString"), candidate("__proto__")] });
     assert.deepEqual(again.actions, []);
     assert.equal(h.fake.windows().length, 3);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("openWindow and ensureSession run commands through the login environment with literal argv", async () => {
+  const fake = new FakeRex();
+  const rex = createRexTabsClient({ rexBin: "/opt/rex", execFile: fake.exec });
+  await rex.ensureSession("Agent Tabs", { windowLabel: "Home", command: ["sh", "-c", "echo $HOME"] });
+  await rex.openWindow({ session: "Agent Tabs", windowLabel: "W", cwd: "/", command: ["pi", "a b"], focus: false });
+  for (const call of fake.calls.filter((c) => c.includes("new"))) {
+    assert.ok(!call.includes("--shell=none"), `unexpected --shell=none in ${call.join(" ")}`);
+    assert.ok(call.includes("--keep-open"));
+    assert.ok(call.includes("--"));
+  }
+  assert.deepEqual(fake.calls.find((c) => c.includes("window") && c.includes("new"))!.slice(-3), ["--", "pi", "a b"]);
+});
+
+test("ensureSession rejects an invalid pane label before creating anything", async () => {
+  const fake = new FakeRex();
+  const rex = createRexTabsClient({ rexBin: "/opt/rex", execFile: fake.exec });
+  await assert.rejects(rex.ensureSession("Tabs", { windowLabel: "Home", paneLabel: "-bad" }), /must not start with "-"/);
+  assert.equal(fake.calls.filter((c) => c.includes("session") && c.includes("new")).length, 0);
+  assert.equal(fake.sessions.length, 0);
+});
+
+test("stale-lock reclaim never removes a live holder's lock or leaves the reclaim gate behind", async () => {
+  const h = setup();
+  try {
+    mkdirSync(h.opts.stateDir, { recursive: true, mode: 0o700 });
+    const lockPath = path.join(h.opts.stateDir, "state.lock");
+    const gatePath = `${lockPath}.reclaim`;
+    const deadRaw = JSON.stringify({ pid: 2 ** 30, acquiredAtMs: Date.now(), token: "dead" });
+    const liveRaw = JSON.stringify({ pid: process.pid, acquiredAtMs: Date.now(), token: "live" });
+
+    // The stale lock was already replaced by a live holder: the reclaimer must leave it alone.
+    writeFileSync(lockPath, liveRaw);
+    assert.equal(reclaimStaleStateLock(h.opts.stateDir, deadRaw), false);
+    assert.equal(readFileSync(lockPath, "utf8"), liveRaw);
+    assert.ok(!existsSync(gatePath));
+
+    // Same content but no longer stale (live PID, fresh): left alone.
+    assert.equal(reclaimStaleStateLock(h.opts.stateDir, liveRaw), false);
+    assert.equal(readFileSync(lockPath, "utf8"), liveRaw);
+
+    // Another live reclaimer holds the gate: back off without touching either file.
+    writeFileSync(lockPath, deadRaw);
+    writeFileSync(gatePath, JSON.stringify({ pid: process.pid, acquiredAtMs: Date.now() }));
+    assert.equal(reclaimStaleStateLock(h.opts.stateDir, deadRaw), false);
+    assert.equal(readFileSync(lockPath, "utf8"), deadRaw);
+    assert.ok(existsSync(gatePath));
+
+    // A gate left by a dead reclaimer is cleared, and the next attempt reclaims the stale lock.
+    writeFileSync(gatePath, JSON.stringify({ pid: 2 ** 30, acquiredAtMs: Date.now() }));
+    assert.equal(reclaimStaleStateLock(h.opts.stateDir, deadRaw), false);
+    assert.ok(!existsSync(gatePath));
+    assert.equal(reclaimStaleStateLock(h.opts.stateDir, deadRaw), true);
+    assert.ok(!existsSync(lockPath));
+    assert.ok(!existsSync(gatePath));
+
+    // Several concurrent passes racing to reclaim one stale lock still open exactly one window.
+    writeFileSync(lockPath, deadRaw);
+    const reports = await Promise.all(
+      [1, 2, 3].map(() => reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:1")] })),
+    );
+    assert.equal(reports.flatMap((r) => r.actions).filter((a) => a.type === "spawn").length, 1);
+    assert.deepEqual(
+      h.fake.windows().map((w) => w.label),
+      ["Home", "Review pr:1"],
+    );
+    assert.ok(!existsSync(lockPath));
+    assert.ok(!existsSync(gatePath));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("a failed close during refresh_briefing keeps the previous tab and opens no second window", async () => {
+  const h = setup();
+  try {
+    await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:1")] });
+    const before = h.state().records["pr:1"]!;
+    h.fake.failOn = (args) => args.includes("window") && args.includes("close");
+    const report = await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:1", { revision: "r2" })] });
+    assert.deepEqual(
+      report.actions.map((a) => a.type),
+      ["refresh_briefing"],
+    );
+    assert.deepEqual(
+      report.errors.map((e) => [e.itemId, e.action]),
+      [["pr:1", "refresh_briefing"]],
+    );
+    assert.equal(h.fake.calls.filter((c) => c.includes("window") && c.includes("new")).length, 1);
+    const after = h.state().records["pr:1"]!;
+    assert.equal(after.status, "active");
+    assert.equal(after.revision, "r1");
+    assert.equal(after.windowId, before.windowId);
+    assert.equal(after.sessionRef, before.sessionRef);
+
+    h.fake.failOn = undefined;
+    const retry = await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:1", { revision: "r2" })] });
+    assert.deepEqual(
+      retry.actions.map((a) => a.type),
+      ["refresh_briefing"],
+    );
+    assert.equal(h.state().records["pr:1"]!.revision, "r2");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("a dry run predicts restart and resume when the sibling session is gone on the same server", async () => {
+  const h = setup();
+  try {
+    await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:1")] });
+    h.fake.sessions = []; // the sibling session was closed; the server (instance ID) is unchanged
+    const dry = await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:1")], dryRun: true });
+    assert.equal(dry.restarted, true);
+    assert.deepEqual(
+      dry.actions.map((a) => a.type),
+      ["resume"],
+    );
+    assert.equal(dry.state.sessionId, undefined);
+    assert.equal(h.fake.sessions.length, 0, "dry run must not recreate the session");
+
+    const real = await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:1")] });
+    assert.equal(real.restarted, true);
+    assert.deepEqual(
+      real.actions.map((a) => a.type),
+      dry.actions.map((a) => a.type),
+    );
+    assert.equal(h.state().records["pr:1"]!.status, "active");
+    assert.equal(h.state().sessionId, h.fake.sessions[0]!.sessionId);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("a resume fallback launch carries the new revision instead of the stale record", async () => {
+  const h = setup();
+  try {
+    let interaction: "untouched" | "interacted" = "untouched";
+    const noResume: HarnessAdapter = {
+      name: "no-resume",
+      async prepareLaunch(ctx) {
+        return { command: ["agent", "--briefing", ctx.briefingPath], sessionRef: `conv-${ctx.title}` };
+      },
+      resumeCommand: () => null,
+      async inspectInteraction() {
+        return interaction;
+      },
+    };
+    const opts = { ...h.opts, harness: noResume };
+    await reconcileWorkspaceAgentTabs({ ...opts, candidates: [candidate("pr:1")] });
+    interaction = "interacted";
+    h.fake.restart();
+    const next = candidate("pr:1", { revision: "r2", title: "Review pr:1 again", tabLabel: "Again pr:1", cwd: "/var" });
+    const report = await reconcileWorkspaceAgentTabs({ ...opts, candidates: [next] });
+    assert.deepEqual(
+      report.actions.map((a) => a.type),
+      ["noop", "resume"],
+    );
+    const rec = h.state().records["pr:1"]!;
+    assert.equal(rec.revision, "r2");
+    assert.equal(rec.title, "Review pr:1 again");
+    assert.equal(rec.tabLabel, "Again pr:1");
+    assert.equal(rec.cwd, "/var");
+    assert.equal(rec.sessionRef, "conv-Review pr:1 again");
+    assert.equal(h.fake.windows().find((w) => w.windowId === rec.windowId)?.label, "Again pr:1");
+
+    interaction = "untouched";
+    const settled = await reconcileWorkspaceAgentTabs({ ...opts, candidates: [next] });
+    assert.deepEqual(settled.actions, []);
   } finally {
     h.cleanup();
   }

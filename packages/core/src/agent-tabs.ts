@@ -138,9 +138,11 @@ export interface ReconcileInput {
   readonly liveServerInstanceId?: string;
   /**
    * ID of the live sibling terminal session. When both this and `state.sessionId` are known and
-   * differ, the session was recreated and the pass is treated as a restart.
+   * differ, the session was recreated and the pass is treated as a restart. `null` means the server
+   * was queried and the sibling session does not exist (also a restart when a session was
+   * recorded); `undefined` means the caller did not check.
    */
-  readonly liveSessionId?: string;
+  readonly liveSessionId?: string | null;
   readonly nowMs: number;
   /** Harness name recorded on newly spawned records. */
   readonly harness: string;
@@ -403,7 +405,8 @@ export function reconcileAgentTabs(input: ReconcileInput): ReconcileResult {
   }
 
   const serverInstanceId = input.liveServerInstanceId ?? state.serverInstanceId;
-  const sessionId = input.liveSessionId ?? state.sessionId;
+  const sessionId =
+    input.liveSessionId === null ? undefined : (input.liveSessionId ?? state.sessionId);
   const nextState: AgentTabState = {
     schemaVersion: AGENT_TAB_STATE_SCHEMA_VERSION,
     ...(serverInstanceId !== undefined ? { serverInstanceId } : {}),

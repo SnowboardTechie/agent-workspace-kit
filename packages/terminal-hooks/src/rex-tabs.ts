@@ -255,10 +255,11 @@ export function createRexTabsClient(options: RexTabsClientOptions = {}): RexTabs
       if (existing) return { ...existing, created: false };
 
       const windowLabel = validateLabel("window", initialWindow?.windowLabel ?? "Home");
+      const paneLabel = validateLabel("window", initialWindow?.paneLabel ?? windowLabel);
       const args = ["session", "new", label, "--window", windowLabel, "--json"];
       if (initialWindow?.cwd) args.push(`--cwd=${initialWindow.cwd}`);
       if (initialWindow?.command && initialWindow.command.length > 0) {
-        args.push("--keep-open", "--shell=none", "--", ...initialWindow.command);
+        args.push("--keep-open", "--", ...initialWindow.command);
       }
       const rec = asRecord(parseJson(await rex(args), "session new"));
       const sessionId = str(rec?.session_id);
@@ -266,7 +267,6 @@ export function createRexTabsClient(options: RexTabsClientOptions = {}): RexTabs
       const first = Array.isArray(rec?.initial_windows) ? asRecord(rec.initial_windows[0]) : undefined;
       const firstBlock = Array.isArray(first?.block_ids) ? str(first.block_ids[0]) : undefined;
       if (firstBlock !== undefined) {
-        const paneLabel = validateLabel("window", initialWindow?.paneLabel ?? windowLabel);
         await renameBestEffort(label, firstBlock, paneLabel);
       }
       return { sessionId, label, created: true };
@@ -291,7 +291,6 @@ export function createRexTabsClient(options: RexTabsClientOptions = {}): RexTabs
         `--cwd=${opts.cwd}`,
         `--focus=${opts.focus ? "true" : "false"}`,
         "--keep-open",
-        "--shell=none",
         "--json",
         "--",
         ...envPrefix(opts.env),

@@ -2,11 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   closeSync,
-  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
-  renameSync,
   rmSync,
   statSync,
   writeSync,
@@ -199,19 +197,18 @@ export function writeBriefingFile(
 }
 
 // ---------------------------------------------------------------------------------------------
-// ---------------------------------------------------------------------------------------------
 // State-directory lock
 // ---------------------------------------------------------------------------------------------
 
 export const AGENT_TABS_LOCK_FILE = "state.lock";
 export const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
-export const DEFAULT_LOCK_STALE_MS = 60_000;
+export const DEFAULT_LOCK_STALE_MS = 300_000;
 const LOCK_POLL_MS = 25;
 
 interface LockContent {
   readonly pid: number;
   readonly acquiredAtMs: number;
-  readonly token: string;
+  readonly token?: string;
 }
 
 function readLock(lockPath: string): { raw: string; content?: LockContent; mtimeMs: number } | undefined {
@@ -241,32 +238,51 @@ function pidIsDead(pid: number): boolean {
   }
 }
 
+const RECLAIM_GATE_STALE_MS = 5_000;
+
+function lockIsStale(held: { content?: LockContent; mtimeMs: number }, staleMs: number): boolean {
+  const ageMs = Date.now() - (held.content?.acquiredAtMs ?? held.mtimeMs);
+  return (held.content !== undefined && pidIsDead(held.content.pid)) || ageMs >= staleMs;
+}
+
 /**
- * Remove a lock judged stale without deleting a lock another process created in the meantime:
- * rename it to a private name (atomic, so exactly one reclaimer wins), confirm it is the same lock
- * that was judged stale, and only then delete it. A fresh lock taken by mistake is put back.
+ * Remove `<stateDir>/state.lock` only if it is still exactly the lock judged stale (`staleRaw`) and
+ * still stale. Reclaimers are serialized by a short-lived `state.lock.reclaim` gate file, and the
+ * lock itself is never renamed or relinked, so a live holder's lock is never moved off disk.
+ * Returns `true` when the stale lock was removed.
  */
-function reclaimStaleLock(lockPath: string, staleRaw: string): void {
-  const aside = `${lockPath}.stale.${randomUUID()}`;
+export function reclaimStaleStateLock(
+  stateDir: string,
+  staleRaw: string,
+  staleMs: number = DEFAULT_LOCK_STALE_MS,
+): boolean {
+  const lockPath = resolveInside(stateDir, AGENT_TABS_LOCK_FILE);
+  const gatePath = `${lockPath}.reclaim`;
+  let fd: number;
   try {
-    renameSync(lockPath, aside);
-  } catch {
-    return; // someone else reclaimed or released it first
+    fd = openSync(gatePath, "wx", 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    // Another reclaimer holds the gate; clear it only if that reclaimer is gone or stuck.
+    const gate = readLock(gatePath);
+    if (gate && lockIsStale(gate, RECLAIM_GATE_STALE_MS)) rmSync(gatePath, { force: true });
+    return false;
   }
-  let raw: string | undefined;
   try {
-    raw = readFileSync(aside, "utf8");
-  } catch {
-    raw = undefined;
-  }
-  if (raw !== staleRaw) {
     try {
-      linkSync(aside, lockPath); // never clobbers a lock created since
-    } catch {
-      // a newer lock already exists; it owns the directory now
+      writeSync(fd, JSON.stringify({ pid: process.pid, acquiredAtMs: Date.now() }));
+    } finally {
+      closeSync(fd);
     }
+    const current = readLock(lockPath);
+    if (current !== undefined && current.raw === staleRaw && lockIsStale(current, staleMs)) {
+      rmSync(lockPath, { force: true });
+      return true;
+    }
+    return false;
+  } finally {
+    rmSync(gatePath, { force: true });
   }
-  rmSync(aside, { force: true });
 }
 
 async function acquireStateLock(
@@ -294,17 +310,8 @@ async function acquireStateLock(
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
     const held = readLock(lockPath);
-    if (held) {
-      const ageMs = Date.now() - (held.content?.acquiredAtMs ?? held.mtimeMs);
-      const stale =
-        (held.content !== undefined && pidIsDead(held.content.pid)) || ageMs >= staleMs;
-      if (stale) {
-        reclaimStaleLock(lockPath, held.raw);
-        continue;
-      }
-    } else {
-      continue; // released between our open and read
-    }
+    if (held === undefined) continue; // released between our open and read
+    if (lockIsStale(held, staleMs) && reclaimStaleStateLock(stateDir, held.raw, staleMs)) continue;
     if (Date.now() >= deadline) {
       throw new Error(
         `Agent Tabs state ${stateDir} is locked by pid ${held.content?.pid ?? "unknown"}; try again later`,
@@ -332,7 +339,7 @@ export interface AgentTabsRunnerOptions {
   readonly pruneAfterMs?: number;
   /** How long to wait for another pass holding the state lock (default 5 s). */
   readonly lockTimeoutMs?: number;
-  /** Age after which a lock is reclaimed even if its process looks alive (default 60 s). */
+  /** Age after which a lock is reclaimed even if its process looks alive (default 5 min). */
   readonly lockStaleMs?: number;
 }
 
@@ -434,7 +441,9 @@ async function launchCandidate(
 ): Promise<AgentTabRecord | undefined> {
   const { harness, rex, stateDir } = ctx.opts;
   const itemId = candidate.itemId;
-  const base = getOwn(ctx.records, itemId) ?? recordFromCandidate(candidate, harness.name, ctx.nowMs);
+  // Always start from the candidate so a fallback launch never inherits a stale revision, title,
+  // label, cwd, window, or conversation from an older record.
+  const base = recordFromCandidate(candidate, harness.name, ctx.nowMs);
   let launch: HarnessLaunch;
   let briefingPath: string;
   try {
@@ -561,7 +570,14 @@ async function performAction(ctx: PassContext, action: AgentTabAction): Promise<
       }
       return;
     case "refresh_briefing":
-      if (action.closeWindowId) await closeQuietly(ctx, action.itemId, "refresh_briefing", action.closeWindowId);
+      if (
+        action.closeWindowId &&
+        !(await closeQuietly(ctx, action.itemId, "refresh_briefing", action.closeWindowId))
+      ) {
+        // The old window is still open: keep the old conversation rather than opening a second one.
+        setOwn(ctx.records, action.itemId, action.previous);
+        return;
+      }
       await launchCandidate(ctx, action.candidate, focus, "refresh_briefing");
       return;
     case "mark_dismissed":
@@ -630,7 +646,8 @@ async function runPass(opts: PassOptions): Promise<PassResult> {
     candidates: opts.candidates,
     liveWindows,
     liveServerInstanceId: whoami.instanceId,
-    ...(sessionId !== undefined ? { liveSessionId: sessionId } : {}),
+    // `null`: the server was queried and the sibling session is gone, which dry runs must also see.
+    liveSessionId: sessionId ?? null,
     nowMs,
     harness: harness.name,
     interactions,
@@ -719,13 +736,16 @@ export async function openWorkspaceAgentTab(
       return { itemId, outcome, windowId, report: { ...report, state } };
     };
 
-    if (ctx.focusedWindowId !== undefined) return finish("opened", ctx.focusedWindowId);
+    // runPass already persisted state.json for both of these outcomes.
+    if (ctx.focusedWindowId !== undefined) {
+      return { itemId, outcome: "opened", windowId: ctx.focusedWindowId, report };
+    }
 
     const existing = getOwn(ctx.records, itemId);
     if (existing?.status === "active" && existing.windowId !== undefined) {
       try {
         await opts.rex.focusWindow(ctx.session, existing.windowId);
-        return finish("focused", existing.windowId);
+        return { itemId, outcome: "focused", windowId: existing.windowId, report };
       } catch (error) {
         ctx.errors.push({ itemId, action: "open", message: message(error) });
       }
@@ -735,9 +755,6 @@ export async function openWorkspaceAgentTab(
     if (existing?.status === "active" && existing.revision === candidate.revision && existing.sessionRef) {
       opened = await resumeRecord(ctx, { ...existing }, candidate, true);
     } else {
-      if (existing && (existing.status !== "active" || existing.revision !== candidate.revision)) {
-        delete ctx.records[itemId];
-      }
       opened = await launchCandidate(ctx, candidate, true, "open");
     }
     if (!opened?.windowId) {

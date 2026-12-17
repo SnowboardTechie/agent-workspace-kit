@@ -536,3 +536,25 @@ test("prototype-named item IDs (toString, __proto__) are handled as ordinary own
     { type: "noop", itemId: "toString", reason: "retirement_held", interaction: "unobserved" },
   ]);
 });
+
+test("liveSessionId null (sibling session gone) is a restart and clears the recorded session ID", () => {
+  const state: AgentTabState = { ...stateWith([record("a")]), sessionId: "session:old" };
+  const gone = run({ state, liveSessionId: null });
+  assert.equal(gone.restarted, true);
+  assert.deepEqual(
+    gone.actions.map((a) => a.type),
+    ["resume"],
+  );
+  assert.equal(gone.nextState.sessionId, undefined);
+  assert.ok(!("sessionId" in gone.nextState));
+
+  // Omitted means unknown: no restart is inferred from it, and the recorded ID is kept.
+  const unknown = run({ state, liveWindows: live("a") });
+  assert.equal(unknown.restarted, false);
+  assert.equal(unknown.nextState.sessionId, "session:old");
+
+  // No session recorded yet: null is not a restart.
+  const fresh = run({ state: stateWith([record("a")]), liveSessionId: null, liveWindows: live("a") });
+  assert.equal(fresh.restarted, false);
+  assert.deepEqual(fresh.actions, []);
+});
