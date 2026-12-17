@@ -1176,3 +1176,89 @@ test("a resume fallback launch carries the new revision instead of the stale rec
     h.cleanup();
   }
 });
+
+test("re-opening a dismissed tab of the same revision resumes the operator's conversation", async () => {
+  const h = setup();
+  try {
+    await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:5")] });
+    const original = h.state().records["pr:5"]!;
+    appendUserMessage(original.sessionRef!);
+    h.fake.userClose(original.windowId!);
+    await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:5")] });
+    assert.equal(h.state().records["pr:5"]!.status, "dismissed");
+
+    const result = await openWorkspaceAgentTab({ ...h.opts, candidate: candidate("pr:5") });
+    assert.equal(result.outcome, "opened");
+    const rec = h.state().records["pr:5"]!;
+    assert.equal(rec.status, "active");
+    assert.equal(rec.sessionRef, original.sessionRef);
+    assert.equal(rec.windowId, result.windowId);
+    const win = h.fake.windows().find((w) => w.windowId === result.windowId)!;
+    assert.deepEqual(win.command, ["env", "PI_REX_NO_RENAME=1", "/opt/pi", "--session", original.sessionRef]);
+    assert.ok(readFileSync(original.sessionRef!, "utf8").includes('"role":"user"'), "conversation kept");
+    assert.equal(h.fake.focused.at(-1), result.windowId);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("re-opening a held interacted tab when focus fails resumes its older-revision conversation", async () => {
+  const h = setup();
+  try {
+    await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:6")] });
+    const original = h.state().records["pr:6"]!;
+    appendUserMessage(original.sessionRef!);
+
+    let focusFailures = 0;
+    h.fake.failOn = (args) => {
+      if (args.includes("window") && args.includes("focus") && focusFailures === 0) {
+        focusFailures += 1;
+        return true;
+      }
+      return false;
+    };
+    const result = await openWorkspaceAgentTab({ ...h.opts, candidate: candidate("pr:6", { revision: "r2" }) });
+    assert.equal(focusFailures, 1);
+    assert.equal(result.outcome, "opened");
+    assert.deepEqual(
+      result.report.actions.map((a) => a.type),
+      ["noop"],
+    );
+    const rec = h.state().records["pr:6"]!;
+    assert.equal(rec.status, "active");
+    assert.equal(rec.revision, "r1");
+    assert.equal(rec.sessionRef, original.sessionRef);
+    assert.equal(rec.windowId, result.windowId);
+    const win = h.fake.windows().find((w) => w.windowId === result.windowId)!;
+    assert.deepEqual(win.command, ["env", "PI_REX_NO_RENAME=1", "/opt/pi", "--session", original.sessionRef]);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("re-opening a retired tab or a dismissed older revision starts a fresh conversation", async () => {
+  const h = setup();
+  try {
+    await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("m:1", { expiresAtMs: T0 + 1 })] });
+    const retiredRef = h.state().records["m:1"]!.sessionRef;
+    h.advance(10);
+    await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [] });
+    assert.equal(h.state().records["m:1"]!.status, "retired");
+    await openWorkspaceAgentTab({ ...h.opts, candidate: candidate("m:1") });
+    assert.notEqual(h.state().records["m:1"]!.sessionRef, retiredRef);
+
+    await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:7")] });
+    const oldRef = h.state().records["pr:7"]!.sessionRef;
+    h.fake.userClose(h.state().records["pr:7"]!.windowId!);
+    await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [] });
+    assert.equal(h.state().records["pr:7"]!.status, "dismissed");
+    // A newer revision re-opens in the reconcile pass itself, as a fresh seeded conversation.
+    const result = await openWorkspaceAgentTab({ ...h.opts, candidate: candidate("pr:7", { revision: "r2" }) });
+    assert.equal(result.outcome, "opened");
+    const rec = h.state().records["pr:7"]!;
+    assert.equal(rec.revision, "r2");
+    assert.notEqual(rec.sessionRef, oldRef);
+  } finally {
+    h.cleanup();
+  }
+});

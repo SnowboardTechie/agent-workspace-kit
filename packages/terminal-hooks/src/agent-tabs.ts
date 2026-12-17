@@ -389,15 +389,12 @@ function setOwn<T>(map: Record<string, T>, key: string, value: T): void {
   Object.defineProperty(map, key, { value, enumerable: true, configurable: true, writable: true });
 }
 
-/** Copy a null-prototype map into a plain JSON-friendly object without prototype pitfalls. */
-function toPlainRecords(map: Record<string, AgentTabRecord>): Record<string, AgentTabRecord> {
-  const out: Record<string, AgentTabRecord> = {};
-  for (const key of Object.keys(map)) setOwn(out, key, map[key]!);
-  return out;
-}
-
-function nullProtoCopy<T>(source: Readonly<Record<string, T>>): Record<string, T> {
-  const out = Object.create(null) as Record<string, T>;
+/**
+ * Copy own entries into a fresh map without prototype pitfalls: a null-prototype map for internal
+ * lookups, or a plain JSON-friendly object for persisted state.
+ */
+function copyRecords<T>(source: Readonly<Record<string, T>>, nullProto: boolean): Record<string, T> {
+  const out = (nullProto ? Object.create(null) : {}) as Record<string, T>;
   for (const key of Object.keys(source)) setOwn(out, key, source[key]!);
   return out;
 }
@@ -465,8 +462,6 @@ async function launchCandidate(
   }
   let record: AgentTabRecord = {
     ...base,
-    status: "active",
-    harness: harness.name,
     briefingPath,
     ...(launch.sessionRef !== undefined ? { sessionRef: launch.sessionRef } : {}),
   };
@@ -669,11 +664,11 @@ async function runPass(opts: PassOptions): Promise<PassResult> {
     session: opts.sessionLabel,
     nowMs,
     sessionsDir,
-    records: nullProtoCopy(plan.nextState.records),
+    records: copyRecords(plan.nextState.records, true),
     errors,
     ...(opts.focusItemId !== undefined ? { focusItemId: opts.focusItemId } : {}),
   };
-  const snapshot = (): AgentTabState => ({ ...plan.nextState, records: toPlainRecords(ctx.records) });
+  const snapshot = (): AgentTabState => ({ ...plan.nextState, records: copyRecords(ctx.records, false) });
   try {
     for (const action of plan.actions) {
       await performAction(ctx, action);
@@ -730,11 +725,6 @@ export async function openWorkspaceAgentTab(
   return withStateLock(opts, async () => {
     const { report, ctx } = await runPass({ ...runner, candidates: [candidate], focusItemId: itemId });
     if (!ctx) throw new Error("openWorkspaceAgentTab: reconcile pass did not run");
-    const finish = (outcome: OpenWorkspaceAgentTabResult["outcome"], windowId: string) => {
-      const state = { ...report.state, records: toPlainRecords(ctx.records) };
-      saveAgentTabState(opts.stateDir, state);
-      return { itemId, outcome, windowId, report: { ...report, state } };
-    };
 
     // runPass already persisted state.json for both of these outcomes.
     if (ctx.focusedWindowId !== undefined) {
@@ -751,17 +741,25 @@ export async function openWorkspaceAgentTab(
       }
     }
 
+    // Re-open the operator's existing conversation when there is one: any active record (including
+    // one held at an older revision because it was interacted with), or a dismissed record of the
+    // same revision. Retired records and dismissed older revisions start a fresh conversation.
+    const canResumeExisting =
+      existing?.sessionRef !== undefined &&
+      (existing.status === "active" ||
+        (existing.status === "dismissed" && existing.revision === candidate.revision));
     let opened: AgentTabRecord | undefined;
-    if (existing?.status === "active" && existing.revision === candidate.revision && existing.sessionRef) {
-      opened = await resumeRecord(ctx, { ...existing }, candidate, true);
+    if (canResumeExisting) {
+      opened = await resumeRecord(ctx, { ...existing, status: "active" }, candidate, true);
     } else {
       opened = await launchCandidate(ctx, candidate, true, "open");
     }
+    const state = { ...report.state, records: copyRecords(ctx.records, false) };
+    saveAgentTabState(opts.stateDir, state);
     if (!opened?.windowId) {
-      saveAgentTabState(opts.stateDir, { ...report.state, records: toPlainRecords(ctx.records) });
       const last = ctx.errors.at(-1);
       throw new Error(`openWorkspaceAgentTab: could not open ${itemId}${last ? `: ${last.message}` : ""}`);
     }
-    return finish("opened", opened.windowId);
+    return { itemId, outcome: "opened", windowId: opened.windowId, report: { ...report, state } };
   });
 }
