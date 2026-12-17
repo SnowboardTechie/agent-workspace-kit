@@ -31,8 +31,6 @@ export interface RexTabsClientOptions {
 
 export interface RexWhoami {
   readonly instanceId: string;
-  readonly sessionCount: number;
-  readonly endpoint: string;
 }
 
 export interface RexSessionSummary {
@@ -48,7 +46,7 @@ export interface OpenWindowOptions {
   readonly cwd: string;
   readonly command: readonly string[];
   readonly focus: boolean;
-  /** Extra environment for the command, applied through `env NAME=VALUE ... -- command`. */
+  /** Extra environment for the command, applied through `env NAME=VALUE ... command`. */
   readonly env?: Record<string, string>;
 }
 
@@ -61,8 +59,6 @@ export interface EnsuredSession {
   readonly sessionId: string;
   readonly label: string;
   readonly created: boolean;
-  /** The first window when the session was created by this call. */
-  readonly initialWindow?: OpenedWindow;
 }
 
 export interface InitialWindowOptions {
@@ -228,6 +224,16 @@ export function createRexTabsClient(options: RexTabsClientOptions = {}): RexTabs
     return stdout;
   };
 
+  // The window or session already exists when this runs; a cosmetic rename failure must never
+  // discard its IDs (that would open a duplicate on the next pass).
+  const renameBestEffort = async (session: string, blockId: string, paneLabel: string): Promise<void> => {
+    try {
+      await rex(["block", "rename", "-s", session, blockId, paneLabel]);
+    } catch {
+      // window/session already created
+    }
+  };
+
   const client: RexTabsClient = {
     rexBin,
     ...(server ? { server } : {}),
@@ -236,12 +242,7 @@ export function createRexTabsClient(options: RexTabsClientOptions = {}): RexTabs
       const rec = asRecord(parseJson(await rex(["whoami", "--json"]), "whoami"));
       const instanceId = str(rec?.instance_id);
       if (instanceId === undefined) throw new Error("rex whoami: response is missing instance_id");
-      const count = rec?.session_count;
-      return {
-        instanceId,
-        sessionCount: typeof count === "number" ? count : 0,
-        endpoint: str(rec?.endpoint) ?? server ?? "",
-      };
+      return { instanceId };
     },
 
     async listSessions() {
@@ -262,14 +263,13 @@ export function createRexTabsClient(options: RexTabsClientOptions = {}): RexTabs
       const rec = asRecord(parseJson(await rex(args), "session new"));
       const sessionId = str(rec?.session_id);
       if (sessionId === undefined) throw new Error("rex session new: response is missing session_id");
-      const first = Array.isArray(rec?.initial_windows) ? rec.initial_windows[0] : undefined;
-      let opened: OpenedWindow | undefined;
-      if (first !== undefined) {
-        opened = parseOpenedWindow(first, "session new");
+      const first = Array.isArray(rec?.initial_windows) ? asRecord(rec.initial_windows[0]) : undefined;
+      const firstBlock = Array.isArray(first?.block_ids) ? str(first.block_ids[0]) : undefined;
+      if (firstBlock !== undefined) {
         const paneLabel = validateLabel("window", initialWindow?.paneLabel ?? windowLabel);
-        await rex(["block", "rename", "-s", label, opened.blockId, paneLabel]);
+        await renameBestEffort(label, firstBlock, paneLabel);
       }
-      return { sessionId, label, created: true, ...(opened ? { initialWindow: opened } : {}) };
+      return { sessionId, label, created: true };
     },
 
     async listWindows(session) {
@@ -299,7 +299,7 @@ export function createRexTabsClient(options: RexTabsClientOptions = {}): RexTabs
       ];
       const opened = parseOpenedWindow(parseJson(await rex(args), "window new"), "window new");
       // Rex labels a new terminal pane `shell`; give it a meaningful label.
-      await rex(["block", "rename", "-s", session, opened.blockId, paneLabel]);
+      await renameBestEffort(session, opened.blockId, paneLabel);
       return opened;
     },
 

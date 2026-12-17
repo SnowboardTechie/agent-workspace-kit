@@ -4,17 +4,8 @@
     "composite": true,
     "rootDir": ".",
     "outDir": "./dist",
-    "lib": [
-      "ES2023"
-    ]
+    "lib": ["ES2023"]
   },
-  "references": [
-    {
-      "path": "../core"
-    }
-  ],
-  "include": [
-    "src/**/*.ts",
-    "test/**/*.ts"
-  ]
+  "references": [{ "path": "../core" }],
+  "include": ["src/**/*.ts", "test/**/*.ts"]
 }

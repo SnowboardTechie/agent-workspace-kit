@@ -215,7 +215,7 @@ run_agent_tabs_hook() {
 	(
 		REX_SERVER="$SERVER" AGENT_TABS_WORKSPACE="$SESSION_LABEL" \
 			nohup "$hook" </dev/null >>"$hook_log" 2>&1 &
-	) || echo "workspace-rex-host: failed to start agent tabs hook ${hook}" >&2
+	)
 	echo "agent tabs hook started: ${hook} (log: ${hook_log})"
 	return 0
 }

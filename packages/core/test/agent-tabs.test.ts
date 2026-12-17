@@ -457,3 +457,82 @@ test("spawned records remember the candidate cwd", () => {
   const result = run({ state: createInitialAgentTabState("Agent Tabs", NOW), candidates: [candidate("a")] });
   assert.equal(result.nextState.records.a?.cwd, "/work/repo");
 });
+
+test("an untouched tab retires when a newer revision arrives already expired", () => {
+  const result = run({
+    state: stateWith([record("a")]),
+    candidates: [candidate("a", { revision: "r2", expiresAtMs: NOW - 1 })],
+    liveWindows: live("a"),
+    interactions: { a: "untouched" },
+  });
+  assert.deepEqual(
+    result.actions.map((a) => a.type),
+    ["retire"],
+  );
+  assert.equal(result.nextState.records.a?.status, "retired");
+  assert.equal(result.nextState.records.a?.expiresAtMs, NOW - 1);
+
+  const held = run({
+    state: stateWith([record("a")]),
+    candidates: [candidate("a", { revision: "r2", expiresAtMs: NOW - 1 })],
+    liveWindows: live("a"),
+    interactions: { a: "interacted" },
+  });
+  assert.deepEqual(
+    held.actions.map((a) => a.type),
+    ["noop"],
+  );
+  assert.equal(held.nextState.records.a?.status, "active");
+});
+
+test("prototype-named item IDs (toString, __proto__) are handled as ordinary own keys", () => {
+  const fresh = run({
+    state: createInitialAgentTabState("Agent Tabs", NOW),
+    candidates: [candidate("toString"), candidate("__proto__"), candidate("hasOwnProperty")],
+  });
+  assert.deepEqual(
+    fresh.actions.map((a) => [a.type, a.itemId]),
+    [
+      ["spawn", "__proto__"],
+      ["spawn", "hasOwnProperty"],
+      ["spawn", "toString"],
+    ],
+  );
+  const records = fresh.nextState.records;
+  assert.ok(Object.hasOwn(records, "toString"));
+  assert.ok(Object.hasOwn(records, "__proto__"));
+  assert.equal(Object.getPrototypeOf(records), Object.prototype);
+  assert.deepEqual(Object.keys(records).sort(), ["__proto__", "hasOwnProperty", "toString"]);
+
+  // Round-trip through JSON (as persisted state) and reconcile again: nothing respawns.
+  const reloaded = JSON.parse(JSON.stringify(fresh.nextState)) as AgentTabState;
+  const withWindows: AgentTabState = {
+    ...reloaded,
+    records: Object.fromEntries(
+      Object.entries(reloaded.records).map(([k, r]) => [k, { ...r, windowId: `window:${k}` }]),
+    ),
+  };
+  const again = run({
+    state: withWindows,
+    candidates: [candidate("toString"), candidate("__proto__"), candidate("hasOwnProperty")],
+    liveWindows: live("toString", "__proto__", "hasOwnProperty"),
+  });
+  assert.deepEqual(again.actions, []);
+
+  // Inherited names in interactions or records never leak in as observations or records.
+  const none = run({ state: createInitialAgentTabState("Agent Tabs", NOW), interactions: {} });
+  assert.deepEqual(none.actions, []);
+  const retire = run({
+    state: stateWith([record("toString", { expiresAtMs: NOW })]),
+    liveWindows: live("toString"),
+    interactions: { toString: "untouched" as const },
+  });
+  assert.deepEqual(
+    retire.actions.map((a) => a.type),
+    ["retire"],
+  );
+  const held = run({ state: stateWith([record("toString", { expiresAtMs: NOW })]), liveWindows: live("toString") });
+  assert.deepEqual(held.actions, [
+    { type: "noop", itemId: "toString", reason: "retirement_held", interaction: "unobserved" },
+  ]);
+});

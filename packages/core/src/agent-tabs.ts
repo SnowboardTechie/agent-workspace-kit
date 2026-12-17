@@ -211,7 +211,18 @@ function withoutWindow(record: AgentTabRecord): AgentTabRecord {
   return rest;
 }
 
-function recordFromCandidate(
+/** Own-property lookup that never falls through to `Object.prototype` (`toString`, `__proto__`). */
+function getOwn<T>(map: Readonly<Record<string, T>> | undefined, key: string): T | undefined {
+  return map !== undefined && Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
+/** Define `key` as a plain own data property, safe even for `__proto__`. */
+function setOwn<T>(map: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(map, key, { value, enumerable: true, configurable: true, writable: true });
+}
+
+/** Build the fresh `active` record a newly spawned tab starts from. */
+export function recordFromCandidate(
   candidate: AgentTabCandidate,
   harness: string,
   nowMs: number,
@@ -265,7 +276,7 @@ function withCandidateSchedule(
  */
 export function reconcileAgentTabs(input: ReconcileInput): ReconcileResult {
   const { state, nowMs, harness } = input;
-  const interactions = input.interactions ?? {};
+  const interactions = input.interactions;
   const retireNow = new Set(input.retireItemIds ?? []);
   const liveWindowIds = new Set(input.liveWindows.map((w) => w.windowId));
 
@@ -289,15 +300,17 @@ export function reconcileAgentTabs(input: ReconcileInput): ReconcileResult {
   const records: Record<string, AgentTabRecord> = {};
 
   for (const itemId of itemIds) {
-    let record = state.records[itemId];
+    let record = getOwn(state.records, itemId);
     const candidate = candidates.get(itemId);
     const openCandidate = candidate !== undefined && isOpenAt(candidate, nowMs) ? candidate : undefined;
-    const observed = interactions[itemId];
+    const observed = getOwn(interactions, itemId);
     const interaction: InteractionState | "unobserved" = observed ?? "unobserved";
     const untouched = observed === "untouched";
 
     if (record?.status === "active") {
-      if (candidate && candidate.revision === record.revision) {
+      const candidateExpired =
+        candidate !== undefined && candidate.expiresAtMs !== undefined && candidate.expiresAtMs <= nowMs;
+      if (candidate && (candidate.revision === record.revision || candidateExpired)) {
         record = withCandidateSchedule(record, candidate, nowMs);
       }
       const windowLive = record.windowId !== undefined && liveWindowIds.has(record.windowId);
@@ -327,7 +340,7 @@ export function reconcileAgentTabs(input: ReconcileInput): ReconcileResult {
             previous: record,
             ...(windowLive ? { closeWindowId: record.windowId } : {}),
           });
-          records[itemId] = recordFromCandidate(newRevision, harness, nowMs);
+          setOwn(records, itemId, recordFromCandidate(newRevision, harness, nowMs));
           continue;
         }
 
@@ -340,7 +353,7 @@ export function reconcileAgentTabs(input: ReconcileInput): ReconcileResult {
               record,
               ...(windowLive ? { windowId: record.windowId } : {}),
             });
-            records[itemId] = { ...withoutWindow(record), status: "retired", updatedAtMs: nowMs };
+            setOwn(records, itemId, { ...withoutWindow(record), status: "retired", updatedAtMs: nowMs });
             continue;
           }
           actions.push({ type: "noop", itemId, reason: "retirement_held", interaction });
@@ -359,11 +372,11 @@ export function reconcileAgentTabs(input: ReconcileInput): ReconcileResult {
             record,
             ...(candidate !== undefined ? { candidate } : {}),
           });
-          records[itemId] = withoutWindow(record);
+          setOwn(records, itemId, withoutWindow(record));
           continue;
         }
 
-        records[itemId] = record;
+        setOwn(records, itemId, record);
         continue;
       }
     }
@@ -372,20 +385,20 @@ export function reconcileAgentTabs(input: ReconcileInput): ReconcileResult {
     if (record !== undefined && record.status !== "active") {
       if (openCandidate !== undefined && openCandidate.revision !== record.revision) {
         actions.push({ type: "spawn", itemId, reason: "new_revision", candidate: openCandidate });
-        records[itemId] = recordFromCandidate(openCandidate, harness, nowMs);
+        setOwn(records, itemId, recordFromCandidate(openCandidate, harness, nowMs));
         continue;
       }
       const prunable =
         candidate === undefined &&
         input.pruneAfterMs !== undefined &&
         nowMs - record.updatedAtMs >= input.pruneAfterMs;
-      if (!prunable) records[itemId] = record;
+      if (!prunable) setOwn(records, itemId, record);
       continue;
     }
 
     if (record === undefined && openCandidate !== undefined) {
       actions.push({ type: "spawn", itemId, reason: "new", candidate: openCandidate });
-      records[itemId] = recordFromCandidate(openCandidate, harness, nowMs);
+      setOwn(records, itemId, recordFromCandidate(openCandidate, harness, nowMs));
     }
   }
 

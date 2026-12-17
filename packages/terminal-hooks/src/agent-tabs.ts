@@ -1,10 +1,21 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeSync,
+} from "node:fs";
 import path from "node:path";
 import {
   createInitialAgentTabState,
   reconcileAgentTabs,
-  sanitizeTabLabel,
+  recordFromCandidate,
   type AgentTabAction,
   type AgentTabCandidate,
   type AgentTabRecord,
@@ -188,11 +199,127 @@ export function writeBriefingFile(
 }
 
 // ---------------------------------------------------------------------------------------------
+// ---------------------------------------------------------------------------------------------
+// State-directory lock
+// ---------------------------------------------------------------------------------------------
+
+export const AGENT_TABS_LOCK_FILE = "state.lock";
+export const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
+export const DEFAULT_LOCK_STALE_MS = 60_000;
+const LOCK_POLL_MS = 25;
+
+interface LockContent {
+  readonly pid: number;
+  readonly acquiredAtMs: number;
+  readonly token: string;
+}
+
+function readLock(lockPath: string): { raw: string; content?: LockContent; mtimeMs: number } | undefined {
+  try {
+    const raw = readFileSync(lockPath, "utf8");
+    const mtimeMs = statSync(lockPath).mtimeMs;
+    try {
+      const parsed = JSON.parse(raw) as Partial<LockContent>;
+      if (typeof parsed.pid === "number" && typeof parsed.acquiredAtMs === "number") {
+        return { raw, content: parsed as LockContent, mtimeMs };
+      }
+    } catch {
+      // partially written by a concurrent acquirer, or corrupt
+    }
+    return { raw, mtimeMs };
+  } catch {
+    return undefined;
+  }
+}
+
+function pidIsDead(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+/**
+ * Remove a lock judged stale without deleting a lock another process created in the meantime:
+ * rename it to a private name (atomic, so exactly one reclaimer wins), confirm it is the same lock
+ * that was judged stale, and only then delete it. A fresh lock taken by mistake is put back.
+ */
+function reclaimStaleLock(lockPath: string, staleRaw: string): void {
+  const aside = `${lockPath}.stale.${randomUUID()}`;
+  try {
+    renameSync(lockPath, aside);
+  } catch {
+    return; // someone else reclaimed or released it first
+  }
+  let raw: string | undefined;
+  try {
+    raw = readFileSync(aside, "utf8");
+  } catch {
+    raw = undefined;
+  }
+  if (raw !== staleRaw) {
+    try {
+      linkSync(aside, lockPath); // never clobbers a lock created since
+    } catch {
+      // a newer lock already exists; it owns the directory now
+    }
+  }
+  rmSync(aside, { force: true });
+}
+
+async function acquireStateLock(
+  stateDir: string,
+  timeoutMs: number,
+  staleMs: number,
+): Promise<() => void> {
+  ensurePrivateDir(stateDir);
+  const lockPath = resolveInside(stateDir, AGENT_TABS_LOCK_FILE);
+  const token = randomUUID();
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const fd = openSync(lockPath, "wx", 0o600);
+      try {
+        writeSync(fd, JSON.stringify({ pid: process.pid, acquiredAtMs: Date.now(), token }));
+      } finally {
+        closeSync(fd);
+      }
+      return () => {
+        // Release only our own lock.
+        if (readLock(lockPath)?.content?.token === token) rmSync(lockPath, { force: true });
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    const held = readLock(lockPath);
+    if (held) {
+      const ageMs = Date.now() - (held.content?.acquiredAtMs ?? held.mtimeMs);
+      const stale =
+        (held.content !== undefined && pidIsDead(held.content.pid)) || ageMs >= staleMs;
+      if (stale) {
+        reclaimStaleLock(lockPath, held.raw);
+        continue;
+      }
+    } else {
+      continue; // released between our open and read
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Agent Tabs state ${stateDir} is locked by pid ${held.content?.pid ?? "unknown"}; try again later`,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS));
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Host runner
 // ---------------------------------------------------------------------------------------------
 
 export interface AgentTabsRunnerOptions {
-  /** Private, host-only state directory (`state.json`, `briefings/`, `sessions/`). */
+  /** Private, host-only state directory (`state.json`, `state.lock`, `briefings/`, `sessions/`). */
   readonly stateDir: string;
   /** Label of the sibling Rex session that holds the Agent Tabs. */
   readonly sessionLabel: string;
@@ -203,12 +330,16 @@ export interface AgentTabsRunnerOptions {
   /** First window of the sibling session when it has to be created (default a `Home` shell). */
   readonly homeWindow?: InitialWindowOptions;
   readonly pruneAfterMs?: number;
+  /** How long to wait for another pass holding the state lock (default 5 s). */
+  readonly lockTimeoutMs?: number;
+  /** Age after which a lock is reclaimed even if its process looks alive (default 60 s). */
+  readonly lockStaleMs?: number;
 }
 
 export interface ReconcileWorkspaceAgentTabsOptions extends AgentTabsRunnerOptions {
   readonly candidates: readonly AgentTabCandidate[];
   readonly retireItemIds?: readonly string[];
-  /** Plan only: no Rex mutations, no file writes. */
+  /** Plan only: no Rex mutations, no file writes, no lock. */
   readonly dryRun?: boolean;
 }
 
@@ -233,6 +364,7 @@ export interface OpenWorkspaceAgentTabOptions extends AgentTabsRunnerOptions {
 
 export interface OpenWorkspaceAgentTabResult {
   readonly itemId: string;
+  /** `focused`: the tab was already live and was focused; `opened`: a window was opened with focus. */
   readonly outcome: "focused" | "opened";
   readonly windowId: string;
   readonly report: WorkspaceReconcileReport;
@@ -242,13 +374,39 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function getOwn<T>(map: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
+function setOwn<T>(map: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(map, key, { value, enumerable: true, configurable: true, writable: true });
+}
+
+/** Copy a null-prototype map into a plain JSON-friendly object without prototype pitfalls. */
+function toPlainRecords(map: Record<string, AgentTabRecord>): Record<string, AgentTabRecord> {
+  const out: Record<string, AgentTabRecord> = {};
+  for (const key of Object.keys(map)) setOwn(out, key, map[key]!);
+  return out;
+}
+
+function nullProtoCopy<T>(source: Readonly<Record<string, T>>): Record<string, T> {
+  const out = Object.create(null) as Record<string, T>;
+  for (const key of Object.keys(source)) setOwn(out, key, source[key]!);
+  return out;
+}
+
 interface PassContext {
   readonly opts: AgentTabsRunnerOptions;
   readonly session: string;
   readonly nowMs: number;
   readonly sessionsDir: string;
+  /** Null-prototype map of records being updated by this pass. */
   readonly records: Record<string, AgentTabRecord>;
   readonly errors: AgentTabActionError[];
+  /** Item whose window this pass should open with focus. */
+  readonly focusItemId?: string;
+  /** Window opened with focus for `focusItemId` during this pass, if any. */
+  focusedWindowId?: string;
 }
 
 async function discoverRef(ctx: PassContext, record: AgentTabRecord, opened: OpenedWindow): Promise<string | undefined> {
@@ -263,6 +421,10 @@ async function discoverRef(ctx: PassContext, record: AgentTabRecord, opened: Ope
   }
 }
 
+function noteFocused(ctx: PassContext, itemId: string, focus: boolean, windowId: string): void {
+  if (focus && itemId === ctx.focusItemId) ctx.focusedWindowId = windowId;
+}
+
 /** Seed and open a fresh conversation for `candidate`, patching the record in `ctx.records`. */
 async function launchCandidate(
   ctx: PassContext,
@@ -271,26 +433,14 @@ async function launchCandidate(
   action: AgentTabActionError["action"],
 ): Promise<AgentTabRecord | undefined> {
   const { harness, rex, stateDir } = ctx.opts;
-  const base: AgentTabRecord = ctx.records[candidate.itemId] ?? {
-    itemId: candidate.itemId,
-    kind: candidate.kind,
-    revision: candidate.revision,
-    title: candidate.title,
-    tabLabel: sanitizeTabLabel(candidate.tabLabel),
-    harness: harness.name,
-    cwd: candidate.cwd,
-    status: "active",
-    openedAtMs: ctx.nowMs,
-    updatedAtMs: ctx.nowMs,
-    ...(candidate.expiresAtMs !== undefined ? { expiresAtMs: candidate.expiresAtMs } : {}),
-    ...(candidate.metadata !== undefined ? { metadata: { ...candidate.metadata } } : {}),
-  };
+  const itemId = candidate.itemId;
+  const base = getOwn(ctx.records, itemId) ?? recordFromCandidate(candidate, harness.name, ctx.nowMs);
   let launch: HarnessLaunch;
   let briefingPath: string;
   try {
-    briefingPath = writeBriefingFile(stateDir, candidate.itemId, candidate.revision, candidate.briefingMarkdown);
+    briefingPath = writeBriefingFile(stateDir, itemId, candidate.revision, candidate.briefingMarkdown);
     launch = await harness.prepareLaunch({
-      itemId: candidate.itemId,
+      itemId,
       title: candidate.title,
       tabLabel: base.tabLabel,
       cwd: candidate.cwd,
@@ -300,8 +450,8 @@ async function launchCandidate(
     });
   } catch (error) {
     // Nothing usable was created: forget the record so the next pass spawns again.
-    delete ctx.records[candidate.itemId];
-    ctx.errors.push({ itemId: candidate.itemId, action, message: message(error) });
+    delete ctx.records[itemId];
+    ctx.errors.push({ itemId, action, message: message(error) });
     return undefined;
   }
   let record: AgentTabRecord = {
@@ -311,7 +461,7 @@ async function launchCandidate(
     briefingPath,
     ...(launch.sessionRef !== undefined ? { sessionRef: launch.sessionRef } : {}),
   };
-  ctx.records[candidate.itemId] = record;
+  setOwn(ctx.records, itemId, record);
   try {
     const opened = await rex.openWindow({
       session: ctx.session,
@@ -329,11 +479,12 @@ async function launchCandidate(
       updatedAtMs: ctx.nowMs,
       ...(sessionRef !== undefined ? { sessionRef } : {}),
     };
-    ctx.records[candidate.itemId] = record;
+    setOwn(ctx.records, itemId, record);
+    noteFocused(ctx, itemId, focus, opened.windowId);
     return record;
   } catch (error) {
     // Keep the seeded conversation; the next pass resumes it because no window is recorded.
-    ctx.errors.push({ itemId: candidate.itemId, action, message: message(error) });
+    ctx.errors.push({ itemId, action, message: message(error) });
     return undefined;
   }
 }
@@ -368,7 +519,8 @@ async function resumeRecord(
       updatedAtMs: ctx.nowMs,
       ...(sessionRef !== undefined ? { sessionRef } : {}),
     };
-    ctx.records[record.itemId] = next;
+    setOwn(ctx.records, record.itemId, next);
+    noteFocused(ctx, record.itemId, focus, opened.windowId);
     return next;
   } catch (error) {
     ctx.errors.push({ itemId: record.itemId, action: "resume", message: message(error) });
@@ -376,30 +528,41 @@ async function resumeRecord(
   }
 }
 
-async function closeQuietly(ctx: PassContext, itemId: string, action: AgentTabActionError["action"], windowId: string) {
+async function closeQuietly(
+  ctx: PassContext,
+  itemId: string,
+  action: AgentTabActionError["action"],
+  windowId: string,
+): Promise<boolean> {
   try {
     await ctx.opts.rex.closeWindow(ctx.session, windowId);
+    return true;
   } catch (error) {
     ctx.errors.push({ itemId, action, message: message(error) });
+    return false;
   }
 }
 
 async function performAction(ctx: PassContext, action: AgentTabAction): Promise<void> {
+  const focus = action.itemId === ctx.focusItemId;
   switch (action.type) {
     case "spawn":
-      await launchCandidate(ctx, action.candidate, false, "spawn");
+      await launchCandidate(ctx, action.candidate, focus, "spawn");
       return;
     case "resume": {
-      const record = ctx.records[action.itemId] ?? action.record;
-      await resumeRecord(ctx, record, action.candidate, false);
+      const record = getOwn(ctx.records, action.itemId) ?? action.record;
+      await resumeRecord(ctx, record, action.candidate, focus);
       return;
     }
     case "retire":
-      if (action.windowId) await closeQuietly(ctx, action.itemId, "retire", action.windowId);
+      if (action.windowId && !(await closeQuietly(ctx, action.itemId, "retire", action.windowId))) {
+        // The window is still open: keep the record active so the next pass retries.
+        setOwn(ctx.records, action.itemId, action.record);
+      }
       return;
     case "refresh_briefing":
       if (action.closeWindowId) await closeQuietly(ctx, action.itemId, "refresh_briefing", action.closeWindowId);
-      await launchCandidate(ctx, action.candidate, false, "refresh_briefing");
+      await launchCandidate(ctx, action.candidate, focus, "refresh_briefing");
       return;
     case "mark_dismissed":
     case "noop":
@@ -412,13 +575,13 @@ async function inspectActive(
   state: AgentTabState,
   errors: AgentTabActionError[],
 ): Promise<Record<string, InteractionState>> {
-  const interactions: Record<string, InteractionState> = {};
+  const interactions = Object.create(null) as Record<string, InteractionState>;
   for (const record of Object.values(state.records)) {
     if (record.status !== "active") continue;
     try {
-      interactions[record.itemId] = await harness.inspectInteraction({ record });
+      setOwn(interactions, record.itemId, await harness.inspectInteraction({ record }));
     } catch (error) {
-      interactions[record.itemId] = "unknown";
+      setOwn(interactions, record.itemId, "unknown");
       errors.push({ itemId: record.itemId, action: "inspect", message: message(error) });
     }
   }
@@ -430,7 +593,12 @@ interface PassResult {
   readonly ctx: PassContext | undefined;
 }
 
-async function runPass(opts: ReconcileWorkspaceAgentTabsOptions): Promise<PassResult> {
+interface PassOptions extends ReconcileWorkspaceAgentTabsOptions {
+  readonly focusItemId?: string;
+}
+
+/** One pass. Callers performing a non-dry pass must hold the state lock. */
+async function runPass(opts: PassOptions): Promise<PassResult> {
   const nowMs = (opts.now ?? Date.now)();
   const dryRun = opts.dryRun === true;
   const { rex, harness, stateDir } = opts;
@@ -438,10 +606,10 @@ async function runPass(opts: ReconcileWorkspaceAgentTabsOptions): Promise<PassRe
 
   const whoami = await rex.whoami();
   const loaded = loadAgentTabState(stateDir, opts.sessionLabel, nowMs);
+  // A renamed sibling session keeps the recorded server/session IDs, so the planner sees the
+  // session change as a restart and resumes tabs instead of marking them dismissed.
   const state: AgentTabState =
-    loaded.sessionLabel === opts.sessionLabel
-      ? loaded
-      : { ...createInitialAgentTabState(opts.sessionLabel, nowMs), records: loaded.records };
+    loaded.sessionLabel === opts.sessionLabel ? loaded : { ...loaded, sessionLabel: opts.sessionLabel };
 
   let sessionId: string | undefined;
   let sessionCreated = false;
@@ -477,7 +645,6 @@ async function runPass(opts: ReconcileWorkspaceAgentTabsOptions): Promise<PassRe
     };
   }
 
-  ensurePrivateDir(stateDir);
   const sessionsDir = resolveInside(stateDir, AGENT_TABS_SESSIONS_DIR);
   ensurePrivateDir(sessionsDir);
   const ctx: PassContext = {
@@ -485,10 +652,11 @@ async function runPass(opts: ReconcileWorkspaceAgentTabsOptions): Promise<PassRe
     session: opts.sessionLabel,
     nowMs,
     sessionsDir,
-    records: { ...plan.nextState.records },
+    records: nullProtoCopy(plan.nextState.records),
     errors,
+    ...(opts.focusItemId !== undefined ? { focusItemId: opts.focusItemId } : {}),
   };
-  const snapshot = (): AgentTabState => ({ ...plan.nextState, records: { ...ctx.records } });
+  const snapshot = (): AgentTabState => ({ ...plan.nextState, records: toPlainRecords(ctx.records) });
   try {
     for (const action of plan.actions) {
       await performAction(ctx, action);
@@ -502,62 +670,81 @@ async function runPass(opts: ReconcileWorkspaceAgentTabsOptions): Promise<PassRe
   };
 }
 
+async function withStateLock<T>(opts: AgentTabsRunnerOptions, body: () => Promise<T>): Promise<T> {
+  const release = await acquireStateLock(
+    opts.stateDir,
+    opts.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS,
+    opts.lockStaleMs ?? DEFAULT_LOCK_STALE_MS,
+  );
+  try {
+    return await body();
+  } finally {
+    release();
+  }
+}
+
 /**
  * One end-to-end reconciliation pass: reads the live Rex server and sibling session, inspects
  * interaction for every active tab, plans with `reconcileAgentTabs`, performs the actions, and
- * persists the next state atomically. Per-item failures are collected in `errors`; only failures
- * that prevent planning (Rex unreachable, unreadable state) reject.
+ * persists the next state atomically. Non-dry passes hold an exclusive `state.lock` in the state
+ * directory so overlapping triggers never open duplicate windows. Per-item failures are collected in
+ * `errors`; only failures that prevent planning (Rex unreachable, unreadable state, lock timeout)
+ * reject.
  */
 export async function reconcileWorkspaceAgentTabs(
   opts: ReconcileWorkspaceAgentTabsOptions,
 ): Promise<WorkspaceReconcileReport> {
-  return (await runPass(opts)).report;
+  if (opts.dryRun === true) return (await runPass(opts)).report;
+  return withStateLock(opts, async () => (await runPass(opts)).report);
 }
 
 /**
- * On-demand open: reconcile (so restarts and manual closes are recorded first), then focus the
- * item's live tab if it has one, or open it now with focus, even when it was dismissed or is not
- * scheduled to open yet.
+ * On-demand open: reconcile (so restarts and manual closes are recorded first, opening the target
+ * with focus if the pass spawns or resumes it), then focus the item's live tab if it already had
+ * one, or open it now with focus, even when it was dismissed or is not scheduled to open yet. The
+ * whole sequence runs under the state lock.
  */
 export async function openWorkspaceAgentTab(
   opts: OpenWorkspaceAgentTabOptions,
 ): Promise<OpenWorkspaceAgentTabResult> {
-  const { candidate, ...runner } = opts;
-  const { report, ctx } = await runPass({ ...runner, candidates: [candidate] });
-  if (!ctx) throw new Error("openWorkspaceAgentTab: reconcile pass did not run");
+  // A single-candidate pass must not prune records of other items (they look candidate-less here).
+  const { candidate, pruneAfterMs: _pruneAfterMs, ...runner } = opts;
   const itemId = candidate.itemId;
-  const finish = (outcome: OpenWorkspaceAgentTabResult["outcome"], windowId: string) => {
-    saveAgentTabState(opts.stateDir, { ...report.state, records: { ...ctx.records } });
-    return {
-      itemId,
-      outcome,
-      windowId,
-      report: { ...report, state: { ...report.state, records: { ...ctx.records } } },
+  return withStateLock(opts, async () => {
+    const { report, ctx } = await runPass({ ...runner, candidates: [candidate], focusItemId: itemId });
+    if (!ctx) throw new Error("openWorkspaceAgentTab: reconcile pass did not run");
+    const finish = (outcome: OpenWorkspaceAgentTabResult["outcome"], windowId: string) => {
+      const state = { ...report.state, records: toPlainRecords(ctx.records) };
+      saveAgentTabState(opts.stateDir, state);
+      return { itemId, outcome, windowId, report: { ...report, state } };
     };
-  };
 
-  const existing = ctx.records[itemId];
-  if (existing?.status === "active" && existing.windowId !== undefined) {
-    try {
-      await opts.rex.focusWindow(ctx.session, existing.windowId);
-      return finish("focused", existing.windowId);
-    } catch (error) {
-      ctx.errors.push({ itemId, action: "open", message: message(error) });
+    if (ctx.focusedWindowId !== undefined) return finish("opened", ctx.focusedWindowId);
+
+    const existing = getOwn(ctx.records, itemId);
+    if (existing?.status === "active" && existing.windowId !== undefined) {
+      try {
+        await opts.rex.focusWindow(ctx.session, existing.windowId);
+        return finish("focused", existing.windowId);
+      } catch (error) {
+        ctx.errors.push({ itemId, action: "open", message: message(error) });
+      }
     }
-  }
 
-  let opened: AgentTabRecord | undefined;
-  if (existing?.status === "active" && existing.revision === candidate.revision && existing.sessionRef) {
-    opened = await resumeRecord(ctx, { ...existing }, candidate, true);
-  } else {
-    if (existing && existing.status !== "active") delete ctx.records[itemId];
-    if (existing?.status === "active" && existing.revision !== candidate.revision) delete ctx.records[itemId];
-    opened = await launchCandidate(ctx, candidate, true, "open");
-  }
-  if (!opened?.windowId) {
-    saveAgentTabState(opts.stateDir, { ...report.state, records: { ...ctx.records } });
-    const last = ctx.errors.at(-1);
-    throw new Error(`openWorkspaceAgentTab: could not open ${itemId}${last ? `: ${last.message}` : ""}`);
-  }
-  return finish("opened", opened.windowId);
+    let opened: AgentTabRecord | undefined;
+    if (existing?.status === "active" && existing.revision === candidate.revision && existing.sessionRef) {
+      opened = await resumeRecord(ctx, { ...existing }, candidate, true);
+    } else {
+      if (existing && (existing.status !== "active" || existing.revision !== candidate.revision)) {
+        delete ctx.records[itemId];
+      }
+      opened = await launchCandidate(ctx, candidate, true, "open");
+    }
+    if (!opened?.windowId) {
+      saveAgentTabState(opts.stateDir, { ...report.state, records: toPlainRecords(ctx.records) });
+      const last = ctx.errors.at(-1);
+      throw new Error(`openWorkspaceAgentTab: could not open ${itemId}${last ? `: ${last.message}` : ""}`);
+    }
+    return finish("opened", opened.windowId);
+  });
 }

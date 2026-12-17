@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -288,12 +288,30 @@ test("writePiBriefingSessionFile writes atomically with mode 0600 and inspection
     assert.equal(statSync(path.dirname(file)).mode & 0o777, 0o700);
     assert.equal(inspectPiSessionInteraction(file), "untouched");
 
-    // Assistant-only or custom entries do not count as interaction.
-    const assistant = { type: "message", id: "a1", parentId: null, timestamp: "t", message: { role: "assistant", content: [] } };
-    writeFileSync(file, `${readFileSync(file, "utf8")}${JSON.stringify(assistant)}\n`);
+    // Pi lifecycle entries written on load do not count as interaction.
+    const lifecycle = { type: "thinking_level_change", id: "t1", parentId: null, timestamp: "t", thinkingLevel: "high" };
+    const model = { type: "model_change", id: "m1", parentId: "t1", timestamp: "t", provider: "p", modelId: "m" };
+    writeFileSync(file, `${readFileSync(file, "utf8")}${JSON.stringify(lifecycle)}\n${JSON.stringify(model)}\n`);
     assert.equal(inspectPiSessionInteraction(file), "untouched");
+    const seeded = readFileSync(file, "utf8");
 
     appendUserMessage(file);
+    assert.equal(inspectPiSessionInteraction(file), "interacted");
+
+    // A `!bash` execution (role bashExecution) is interaction too.
+    const bash = {
+      type: "message",
+      id: "b1",
+      parentId: "m1",
+      timestamp: "t",
+      message: { role: "bashExecution", command: "ls", output: "", exitCode: 0, timestamp: 1 },
+    };
+    writeFileSync(file, `${seeded}${JSON.stringify(bash)}\n`);
+    assert.equal(inspectPiSessionInteraction(file), "interacted");
+
+    // Any message entry counts, whatever its role.
+    const assistant = { type: "message", id: "a1", parentId: "m1", timestamp: "t", message: { role: "assistant", content: [] } };
+    writeFileSync(file, `${seeded}${JSON.stringify(assistant)}\n`);
     assert.equal(inspectPiSessionInteraction(file), "interacted");
   } finally {
     cleanup();
@@ -326,13 +344,12 @@ test("inspectPiSessionInteraction fails closed to unknown on missing, empty, mal
 test("rex client passes --autostart=false and -S, and parses whoami, session ls, and inspect JSON", async () => {
   const fake = new FakeRex();
   const rex = createRexTabsClient({ rexBin: "/opt/rex", server: "unix:///tmp/agent-tabs-test/server.sock", execFile: fake.exec });
-  assert.deepEqual(await rex.whoami(), { instanceId: "instance-1", sessionCount: 0, endpoint: "unix:///tmp/x" });
+  assert.deepEqual(await rex.whoami(), { instanceId: "instance-1" });
   assert.deepEqual(fake.calls[0], ["--autostart=false", "-S", "unix:///tmp/agent-tabs-test/server.sock", "whoami", "--json"]);
   assert.deepEqual(await rex.listSessions(), []);
 
   const ensured = await rex.ensureSession("Agent Tabs");
-  assert.equal(ensured.created, true);
-  assert.ok(ensured.initialWindow);
+  assert.deepEqual(ensured, { sessionId: fake.sessions[0]!.sessionId, label: "Agent Tabs", created: true });
   const again = await rex.ensureSession("Agent Tabs");
   assert.deepEqual(again, { sessionId: ensured.sessionId, label: "Agent Tabs", created: false });
   assert.equal(fake.sessions.length, 1);
@@ -709,11 +726,14 @@ test("openWorkspaceAgentTab resumes an active record's conversation after a rest
     await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:42")] });
     const ref = h.state().records["pr:42"]!.sessionRef;
     h.fake.restart();
+    const focusCalls = () => h.fake.calls.filter((c) => c.includes("window") && c.includes("focus")).length;
     const result = await openWorkspaceAgentTab({ ...h.opts, candidate: candidate("pr:42") });
-    // The reconcile pass resumes it unfocused; the open step then focuses the resumed window.
-    assert.equal(result.outcome, "focused");
+    // The reconcile pass resumes the target directly with focus; no separate focus call.
+    assert.equal(result.outcome, "opened");
     assert.equal(h.state().records["pr:42"]!.sessionRef, ref);
-    assert.equal(h.fake.focused.at(-1), result.windowId);
+    assert.equal(h.state().records["pr:42"]!.windowId, result.windowId);
+    assert.deepEqual(h.fake.focused, [result.windowId]);
+    assert.equal(focusCalls(), 0);
   } finally {
     h.cleanup();
   }
@@ -793,6 +813,192 @@ test("custom harness adapters plug in, and inspection errors fail closed", async
       report.errors.map((e) => e.action),
       ["inspect"],
     );
+  } finally {
+    h.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Correction 1 regressions
+// ---------------------------------------------------------------------------------------------
+
+test("renaming the sibling session label resumes active tabs instead of dismissing them", async () => {
+  const h = setup();
+  try {
+    await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:42")] });
+    const before = h.state();
+    const report = await reconcileWorkspaceAgentTabs({
+      ...h.opts,
+      sessionLabel: "Renamed Tabs",
+      candidates: [candidate("pr:42")],
+    });
+    assert.equal(report.restarted, true);
+    assert.deepEqual(
+      report.actions.map((a) => a.type),
+      ["resume"],
+    );
+    const after = h.state();
+    assert.equal(after.sessionLabel, "Renamed Tabs");
+    assert.equal(after.records["pr:42"]!.status, "active");
+    assert.equal(after.records["pr:42"]!.sessionRef, before.records["pr:42"]!.sessionRef);
+    assert.ok(h.fake.windows("Renamed Tabs").some((w) => w.windowId === after.records["pr:42"]!.windowId));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("openWorkspaceAgentTab does not prune other items' dismissed records", async () => {
+  const h = setup();
+  try {
+    await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("a")] });
+    h.fake.userClose(h.state().records.a!.windowId!);
+    await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("a")] });
+    assert.equal(h.state().records.a!.status, "dismissed");
+
+    h.advance(10_000);
+    await openWorkspaceAgentTab({ ...h.opts, pruneAfterMs: 1, candidate: candidate("b") });
+    assert.equal(h.state().records.a?.status, "dismissed", "single-candidate open must not prune item a");
+
+    const full = await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("a"), candidate("b")] });
+    assert.deepEqual(full.actions, []);
+    assert.equal(h.state().records.a?.status, "dismissed");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("concurrent reconcile passes on one state dir open only one window per item", async () => {
+  const h = setup();
+  try {
+    const [one, two] = await Promise.all([
+      reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:1")] }),
+      reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:1")] }),
+    ]);
+    const spawns = [...one.actions, ...two.actions].filter((a) => a.type === "spawn");
+    assert.equal(spawns.length, 1);
+    assert.deepEqual(
+      h.fake.windows().map((w) => w.label),
+      ["Home", "Review pr:1"],
+    );
+    assert.ok(!existsSync(path.join(h.opts.stateDir, "state.lock")), "lock must be released");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("a stale state.lock from a dead process is reclaimed, and a live one times out", async () => {
+  const h = setup();
+  try {
+    const lockPath = path.join(h.opts.stateDir, "state.lock");
+    mkdirSync(h.opts.stateDir, { recursive: true, mode: 0o700 });
+    // A PID far above any real pid_max is guaranteed not to exist.
+    writeFileSync(lockPath, JSON.stringify({ pid: 2 ** 30, acquiredAtMs: Date.now(), token: "dead" }), { mode: 0o600 });
+    const report = await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:1")] });
+    assert.deepEqual(
+      report.actions.map((a) => a.type),
+      ["spawn"],
+    );
+    assert.ok(!existsSync(lockPath));
+
+    // Old lock held by a live PID: reclaimed by age.
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, acquiredAtMs: Date.now() - 120_000, token: "old" }));
+    await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:1")] });
+    assert.ok(!existsSync(lockPath));
+
+    // Fresh lock held by a live PID: waits, then rejects without touching it.
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, acquiredAtMs: Date.now(), token: "live" }));
+    await assert.rejects(
+      reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:1")], lockTimeoutMs: 60 }),
+      /locked by pid/,
+    );
+    assert.match(readFileSync(lockPath, "utf8"), /"live"/);
+
+    // Dry runs never take the lock.
+    const dry = await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("pr:1")], dryRun: true });
+    assert.equal(dry.dryRun, true);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("a failed close during retire keeps the record active with its window", async () => {
+  const h = setup();
+  try {
+    await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("m:1", { expiresAtMs: T0 + 1 })] });
+    const windowId = h.state().records["m:1"]!.windowId!;
+    h.advance(10);
+    h.fake.failOn = (args) => args.includes("window") && args.includes("close");
+    const report = await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [] });
+    assert.deepEqual(
+      report.actions.map((a) => a.type),
+      ["retire"],
+    );
+    assert.deepEqual(
+      report.errors.map((e) => [e.itemId, e.action]),
+      [["m:1", "retire"]],
+    );
+    const rec = h.state().records["m:1"]!;
+    assert.equal(rec.status, "active");
+    assert.equal(rec.windowId, windowId);
+
+    h.fake.failOn = undefined;
+    const retry = await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [] });
+    assert.deepEqual(
+      retry.actions.map((a) => a.type),
+      ["retire"],
+    );
+    assert.equal(h.state().records["m:1"]!.status, "retired");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("openWindow keeps the created window when the pane rename fails", async () => {
+  const fake = new FakeRex();
+  fake.failOn = (args) => args.includes("block") && args.includes("rename");
+  const rex = createRexTabsClient({ rexBin: "/opt/rex", execFile: fake.exec });
+  const ensured = await rex.ensureSession("Agent Tabs");
+  assert.equal(ensured.created, true);
+  const opened = await rex.openWindow({ session: "Agent Tabs", windowLabel: "W", cwd: "/", command: ["sh"], focus: false });
+  assert.match(opened.windowId, /^window:/);
+  assert.match(opened.blockId, /^block:/);
+  assert.equal(fake.windows().length, 2);
+});
+
+test("openWorkspaceAgentTab opens a new item with focus in one step, then focuses it", async () => {
+  const h = setup();
+  try {
+    const focusCalls = () => h.fake.calls.filter((c) => c.includes("window") && c.includes("focus")).length;
+    const opened = await openWorkspaceAgentTab({ ...h.opts, candidate: candidate("pr:9") });
+    assert.equal(opened.outcome, "opened");
+    const newCalls = h.fake.calls.filter((c) => c.includes("window") && c.includes("new"));
+    assert.equal(newCalls.length, 1);
+    assert.ok(newCalls[0]!.includes("--focus=true"));
+    assert.equal(focusCalls(), 0);
+    assert.deepEqual(
+      opened.report.actions.map((a) => a.type),
+      ["spawn"],
+    );
+
+    const again = await openWorkspaceAgentTab({ ...h.opts, candidate: candidate("pr:9") });
+    assert.equal(again.outcome, "focused");
+    assert.equal(again.windowId, opened.windowId);
+    assert.equal(focusCalls(), 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("prototype-named item IDs survive the host runner and persisted state", async () => {
+  const h = setup();
+  try {
+    await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("toString"), candidate("__proto__")] });
+    const state = h.state();
+    assert.ok(Object.hasOwn(state.records, "toString"));
+    assert.ok(Object.hasOwn(state.records, "__proto__"));
+    const again = await reconcileWorkspaceAgentTabs({ ...h.opts, candidates: [candidate("toString"), candidate("__proto__")] });
+    assert.deepEqual(again.actions, []);
+    assert.equal(h.fake.windows().length, 3);
   } finally {
     h.cleanup();
   }

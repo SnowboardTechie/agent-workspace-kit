@@ -503,7 +503,9 @@ mod tests {
         assert!(no_block.focus_tab_in_session("Agent Tabs", "Prep").is_ok());
         let mut no_server = launcher();
         no_server.context.server = None;
-        assert!(no_server.focus_tab_in_session("Agent Tabs", "Prep").is_err());
+        assert!(no_server
+            .focus_tab_in_session("Agent Tabs", "Prep")
+            .is_err());
     }
 
     #[test]

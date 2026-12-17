@@ -82,8 +82,10 @@ export function writePiBriefingSessionFile(filePath: string, opts: PiBriefingSes
 }
 
 /**
- * Classify a Pi session file: `"untouched"` when it parses cleanly with no user messages,
- * `"interacted"` once any user message exists, and `"unknown"` when the file is missing,
+ * Classify a Pi session file: `"untouched"` when it parses cleanly and holds no `message` entries
+ * (a seeded briefing has only the header, `session_info`, `custom_message`, and Pi lifecycle
+ * entries such as `thinking_level_change`), `"interacted"` once any `message` entry exists (user
+ * prompts, `!bash` executions, assistant replies), and `"unknown"` when the file is missing,
  * unreadable, or malformed (so callers fail closed and never retire it).
  */
 export function inspectPiSessionInteraction(sessionFilePath: string): InteractionState {
@@ -95,7 +97,6 @@ export function inspectPiSessionInteraction(sessionFilePath: string): Interactio
   }
   const lines = raw.split("\n").filter((line) => line.trim() !== "");
   if (lines.length === 0) return "unknown";
-  let sawHeader = false;
   let interacted = false;
   for (const [i, line] of lines.entries()) {
     let entry: unknown;
@@ -108,14 +109,9 @@ export function inspectPiSessionInteraction(sessionFilePath: string): Interactio
     const rec = entry as Record<string, unknown>;
     if (i === 0) {
       if (rec.type !== "session") return "unknown";
-      sawHeader = true;
       continue;
     }
-    if (rec.type === "message") {
-      const message = rec.message as Record<string, unknown> | undefined;
-      if (message?.role === "user") interacted = true;
-    }
+    if (rec.type === "message") interacted = true;
   }
-  if (!sawHeader) return "unknown";
   return interacted ? "interacted" : "untouched";
 }
