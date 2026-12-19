@@ -1,5 +1,5 @@
 import type { DurableStore } from "./runtime.ts";
-import type { GateEvalSummary, GateHolder, GateMode, GateRecord, VerdictValue } from "./types.ts";
+import type { GateHolder, GateMode, GateRecord, VerdictValue } from "./types.ts";
 
 const GATE_PREFIX = "gate:";
 
@@ -131,37 +131,6 @@ export class GateController {
         updatedBy: by,
       };
     }
-    await this.#store.put(gateKey(scope, action), next);
-    return next;
-  }
-
-  /**
-   * Attach eval evidence to a gate as advisory input for the human operator.
-   * Safety invariant: the gate's `mode` is preserved exactly; a passing eval
-   * never promotes `shadow` to `live`.
-   */
-  async recordEvalSummary(
-    scope: string,
-    action: string,
-    summary: GateEvalSummary,
-    updatedBy: string,
-  ): Promise<GateRecord> {
-    const current = await this.getGate(scope, action);
-    const next: GateRecord = {
-      ...current,
-      mode: current.mode,
-      lastEval: {
-        suiteId: summary.suiteId,
-        runAt: summary.runAt,
-        passedCount: summary.passedCount,
-        totalCount: summary.totalCount,
-        passRate: summary.passRate,
-        ...(summary.holdoutPassRate !== undefined ? { holdoutPassRate: summary.holdoutPassRate } : {}),
-        ...(summary.decision !== undefined ? { decision: summary.decision } : {}),
-      },
-      updatedAt: this.#now().toISOString(),
-      updatedBy,
-    };
     await this.#store.put(gateKey(scope, action), next);
     return next;
   }

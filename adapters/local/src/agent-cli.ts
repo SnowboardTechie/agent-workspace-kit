@@ -5,10 +5,10 @@
  * Safety model:
  * - read-only commands (`schema`, `status`, `items`, `item`) only issue `GET`s
  *   against the workspace HTTP API;
- * - `eval` is isolated: it reads a frozen suite and an agent folder, calls a
- *   model (fixture simulator or the loopback model proxy), and prints a
- *   scorecard. It never opens SQLite state, never writes into the vault, and
- *   never touches gates.
+ * - `eval` is isolated: it reads a frozen suite and an agent folder through a
+ *   read-only vault view, calls the model through an ephemeral loopback model
+ *   proxy, and prints the scorecard. It never opens SQLite state, never writes
+ *   into the vault, and never touches gates.
  * - There is deliberately no command that promotes or changes a gate or
  *   executes a live external write. Gate promotion stays human-only.
  */
@@ -22,6 +22,7 @@ import {
   lstatSync,
   openSync,
   readFileSync,
+  readSync,
   realpathSync,
   writeFileSync,
 } from "node:fs";
@@ -29,14 +30,19 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   AgentFolderError,
+  checkEvalBaselineCompatibility,
   EvalSuiteError,
+  loadAgentFolder,
   normalizeVaultPath,
+  parseEvalRunSummary,
   parseEvalSuite,
   ProviderPolicyError,
   runEvalSuite,
+  selectEvalCases,
   type EvalRunSummary,
   type EvalSplit,
-  type ModelClient,
+  type VaultStore,
+  type WorkspaceItemState,
 } from "@agent-workspace-kit/core";
 import {
   ModelProxyClient,
@@ -46,7 +52,6 @@ import {
   type ModelUpstreamTransport,
 } from "@agent-workspace-kit/model-proxy";
 import { loadWorkspaceConfig } from "./config.ts";
-import { createFixtureEvalModelClient } from "./fixture-eval-model.ts";
 import { FsGitVaultStore, VaultSecurityError } from "./vault-store.ts";
 
 export const AGENT_CLI_EXIT = {
@@ -68,6 +73,10 @@ export interface AgentCliIo {
   readonly upstream?: ModelUpstreamTransport;
   /** Programmatic-only: observe the ephemeral model proxy (it is closed before `runAgentCli` resolves). */
   readonly onProxyStarted?: (proxy: ModelProxyServer) => void;
+  /** Programmatic-only: workspace API request timeout in ms. Defaults to 15 000. */
+  readonly apiTimeoutMs?: number;
+  /** Programmatic-only: maximum workspace API response body in bytes. Defaults to 8 MiB. */
+  readonly maxApiResponseBytes?: number;
 }
 
 export class AgentCliError extends Error {
@@ -80,6 +89,23 @@ export class AgentCliError extends Error {
 }
 
 const FORBIDDEN_ACTIONS = ["gate.promote", "gate.set_mode", "live_write"] as const;
+
+/** Every `WorkspaceItemState`, in lifecycle order; `items --state` accepts only these. */
+const ITEM_STATES: readonly WorkspaceItemState[] = [
+  "queued",
+  "running",
+  "needs_review",
+  "approved",
+  "rejected",
+  "failed",
+  "skipped",
+];
+const VALID_ITEM_STATES: ReadonlySet<string> = new Set<string>(ITEM_STATES);
+
+/** Same limits as `workspace-tui` (`tui/crates/workspace-tui/src/api.rs`). */
+const API_TIMEOUT_MS = 15_000;
+const MAX_API_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_TOKEN_FILE_BYTES = 64 * 1024;
 
 const API_FLAGS = [
   { name: "--api-url", value: "<url>", required: true, description: "Workspace HTTP API base URL (http: or https:)." },
@@ -122,7 +148,12 @@ export function agentCliSchema(): Record<string, unknown> {
         http: "GET /api/items",
         args: [
           ...API_FLAGS,
-          { name: "--state", value: "<state>", required: false, description: "Only items in this state (e.g. needs_review)." },
+          {
+            name: "--state",
+            value: "<state>",
+            required: false,
+            description: `Only items in this state: one of ${ITEM_STATES.join(", ")}.`,
+          },
         ],
       },
       {
@@ -135,7 +166,7 @@ export function agentCliSchema(): Record<string, unknown> {
       {
         name: "eval",
         usage:
-          "agent-workspace eval --workspace <dir> --suite <rel-path> [--agent-dir <agents/...>] [--split all|dev|holdout] [--baseline <path>] [--out <path>] [--fixture-model]",
+          "agent-workspace eval --workspace <dir> --suite <rel-path> [--agent-dir <agents/...>] [--split all|dev|holdout] [--baseline <path>] [--out <path>]",
         safety: "isolated-eval",
         args: [
           { name: "--workspace", value: "<dir>", required: true, description: "Workspace directory containing workspace.json." },
@@ -153,11 +184,6 @@ export function agentCliSchema(): Record<string, unknown> {
             value: "<path>",
             required: false,
             description: "Also write the scorecard JSON here (outside the workspace, vault, agents, and state folders; symlinks and hard links refused).",
-          },
-          {
-            name: "--fixture-model",
-            required: false,
-            description: "Use the deterministic offline simulator instead of the loopback model proxy.",
           },
         ],
       },
@@ -187,7 +213,7 @@ const VALUE_FLAGS = new Set([
   "--baseline",
   "--out",
 ]);
-const BOOLEAN_FLAGS = new Set(["--fixture-model", "--help", "-h"]);
+const BOOLEAN_FLAGS = new Set(["--help", "-h"]);
 
 type CommandName = "schema" | "status" | "items" | "item" | "eval";
 
@@ -196,7 +222,7 @@ const COMMAND_FLAGS: Readonly<Record<CommandName, ReadonlySet<string>>> = {
   status: new Set(["--api-url", "--token-file"]),
   items: new Set(["--api-url", "--token-file", "--state"]),
   item: new Set(["--api-url", "--token-file"]),
-  eval: new Set(["--workspace", "--suite", "--agent-dir", "--split", "--baseline", "--out", "--fixture-model"]),
+  eval: new Set(["--workspace", "--suite", "--agent-dir", "--split", "--baseline", "--out"]),
 };
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
@@ -268,24 +294,123 @@ function parseApiUrl(raw: string): URL {
   return url;
 }
 
+/**
+ * Read a `--token-file` without following it into a FIFO, device, directory,
+ * or oversized file: open non-blocking, require a regular file on the open
+ * descriptor, and read at most `MAX_TOKEN_FILE_BYTES + 1` bytes.
+ */
+function readTokenFile(path: string): string {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  } catch (err) {
+    throw new AgentCliError(
+      "token_file_unreadable",
+      `cannot read --token-file: ${(err as NodeJS.ErrnoException).code ?? "error"}`,
+    );
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new AgentCliError("token_file_invalid", "--token-file must be a regular file");
+    }
+    if (st.size > MAX_TOKEN_FILE_BYTES) {
+      throw new AgentCliError("token_file_invalid", `--token-file exceeds ${MAX_TOKEN_FILE_BYTES} bytes`);
+    }
+    const buf = Buffer.alloc(MAX_TOKEN_FILE_BYTES + 1);
+    let total = 0;
+    while (total < buf.length) {
+      let n: number;
+      try {
+        n = readSync(fd, buf, total, buf.length - total, null);
+      } catch (err) {
+        throw new AgentCliError(
+          "token_file_unreadable",
+          `cannot read --token-file: ${(err as NodeJS.ErrnoException).code ?? "error"}`,
+        );
+      }
+      if (n === 0) break;
+      total += n;
+    }
+    if (total > MAX_TOKEN_FILE_BYTES) {
+      throw new AgentCliError("token_file_invalid", `--token-file exceeds ${MAX_TOKEN_FILE_BYTES} bytes`);
+    }
+    return buf.subarray(0, total).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+const TOKEN_CONTROL_RE = /[\r\n\0]/;
+
 function resolveApiToken(args: ParsedArgs, env: AgentCliIo["env"], cwd: string): string | undefined {
   const tokenFile = flagString(args, "--token-file");
   if (tokenFile !== undefined) {
-    let raw: string;
-    try {
-      raw = readFileSync(resolve(cwd, tokenFile), "utf8");
-    } catch (err) {
+    const token = readTokenFile(resolve(cwd, tokenFile)).trim();
+    if (!token) throw new AgentCliError("token_file_empty", "--token-file is empty");
+    if (TOKEN_CONTROL_RE.test(token)) {
       throw new AgentCliError(
-        "token_file_unreadable",
-        `cannot read --token-file: ${(err as NodeJS.ErrnoException).code ?? "error"}`,
+        "token_file_invalid",
+        "--token-file must contain a single-line token with no control characters",
       );
     }
-    const token = raw.trim();
-    if (!token) throw new AgentCliError("token_file_empty", "--token-file is empty");
     return token;
   }
   const fromEnv = env?.WORKSPACE_API_TOKEN?.trim();
-  return fromEnv ? fromEnv : undefined;
+  if (!fromEnv) return undefined;
+  if (TOKEN_CONTROL_RE.test(fromEnv)) {
+    throw new AgentCliError("token_invalid", "WORKSPACE_API_TOKEN must be a single-line token with no control characters");
+  }
+  return fromEnv;
+}
+
+interface ApiLimits {
+  readonly timeoutMs: number;
+  readonly maxResponseBytes: number;
+}
+
+function positiveOr(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
+function tooLarge(maxBytes: number): AgentCliError {
+  return new AgentCliError("api_response_too_large", `workspace API response exceeds maximum size of ${maxBytes} bytes`);
+}
+
+/** Read a response body, refusing more than `maxBytes` (declared or streamed). */
+async function readApiTextBounded(res: Response, maxBytes: number): Promise<string> {
+  const contentLengthRaw = res.headers.get("content-length");
+  if (contentLengthRaw !== null) {
+    const declared = Number(contentLengthRaw);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw tooLarge(maxBytes);
+    }
+  }
+  if (!res.body) {
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) throw tooLarge(maxBytes);
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw tooLarge(maxBytes);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 async function apiGet(
@@ -293,39 +418,58 @@ async function apiGet(
   path: string,
   token: string | undefined,
   fetchImpl: typeof fetch,
+  limits: ApiLimits,
 ): Promise<unknown> {
   const base = `${baseUrl.origin}${baseUrl.pathname.replace(/\/+$/, "")}`;
   const target = `${base}${path}`;
   const headers: Record<string, string> = { accept: "application/json" };
   if (token) headers.authorization = `Bearer ${token}`;
-  let res: Response;
-  try {
-    res = await fetchImpl(target, { method: "GET", headers, redirect: "manual" });
-  } catch (err) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), limits.timeoutMs);
+  const failure = (err: unknown): AgentCliError => {
+    if (err instanceof AgentCliError) return err;
+    if (controller.signal.aborted) {
+      return new AgentCliError("api_unreachable", `request to ${baseUrl.origin}${path} timed out after ${limits.timeoutMs} ms`);
+    }
     const msg = err instanceof Error ? err.message : String(err);
-    throw new AgentCliError("api_unreachable", `request to ${baseUrl.origin}${path} failed: ${redact(msg, token)}`);
-  }
-  if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
-    await res.body?.cancel().catch(() => {});
-    throw new AgentCliError(
-      "redirect_refused",
-      `workspace API returned a redirect (HTTP ${res.status}); refusing to follow so the bearer token stays on ${baseUrl.origin}`,
-    );
-  }
-  const text = await res.text();
-  let body: unknown;
+    return new AgentCliError("api_unreachable", `request to ${baseUrl.origin}${path} failed: ${redact(msg, token)}`);
+  };
   try {
-    body = text ? JSON.parse(text) : null;
-  } catch {
-    throw new AgentCliError("api_invalid_json", `workspace API returned non-JSON (HTTP ${res.status})`);
+    let res: Response;
+    try {
+      res = await fetchImpl(target, { method: "GET", headers, redirect: "manual", signal: controller.signal });
+    } catch (err) {
+      throw failure(err);
+    }
+    if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+      await res.body?.cancel().catch(() => {});
+      throw new AgentCliError(
+        "redirect_refused",
+        `workspace API returned a redirect (HTTP ${res.status}); refusing to follow so the bearer token stays on ${baseUrl.origin}`,
+      );
+    }
+    let text: string;
+    try {
+      text = await readApiTextBounded(res, limits.maxResponseBytes);
+    } catch (err) {
+      throw failure(err);
+    }
+    let body: unknown;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      throw new AgentCliError("api_invalid_json", `workspace API returned non-JSON (HTTP ${res.status})`);
+    }
+    if (!res.ok) {
+      const apiErr = (body as { error?: { code?: unknown; message?: unknown } } | null)?.error;
+      const code = typeof apiErr?.code === "string" ? apiErr.code : `http_${res.status}`;
+      const message = typeof apiErr?.message === "string" ? apiErr.message : `workspace API returned HTTP ${res.status}`;
+      throw new AgentCliError(code, redact(`HTTP ${res.status}: ${message}`, token));
+    }
+    return body;
+  } finally {
+    clearTimeout(timer);
   }
-  if (!res.ok) {
-    const apiErr = (body as { error?: { code?: unknown; message?: unknown } } | null)?.error;
-    const code = typeof apiErr?.code === "string" ? apiErr.code : `http_${res.status}`;
-    const message = typeof apiErr?.message === "string" ? apiErr.message : `workspace API returned HTTP ${res.status}`;
-    throw new AgentCliError(code, redact(`HTTP ${res.status}: ${message}`, token));
-  }
-  return body;
 }
 
 function redact(text: string, token: string | undefined): string {
@@ -443,61 +587,31 @@ function readJsonFile(path: string, code: string, label: string): unknown {
   }
 }
 
-/** Fail loudly on a baseline that is not an `EvalRunSummary` this suite produced. */
-function parseEvalRunSummary(raw: unknown, expectedSuiteId?: string): EvalRunSummary {
-  const fail = (msg: string): never => {
-    throw new AgentCliError("invalid_baseline", `baseline is not an eval scorecard: ${msg}`);
+/**
+ * Read-only `VaultStore` for eval runs: reads go through `FsGitVaultStore`
+ * (with `agents` mounted read-only), and every write fails closed, including
+ * writes into `vaultDir` itself.
+ */
+export function createReadOnlyEvalVault(vaultDir: string, agentsDir: string): VaultStore {
+  const innerVault = new FsGitVaultStore(vaultDir, { readOnlyMounts: { agents: agentsDir } });
+  return {
+    readFile: (p) => innerVault.readFile(p),
+    listFiles: (p) => innerVault.listFiles(p),
+    writeFile: async () => {
+      throw new VaultSecurityError("eval vault is read-only");
+    },
   };
-  const isObj = (v: unknown): v is Record<string, unknown> =>
-    typeof v === "object" && v !== null && !Array.isArray(v);
-  const num = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0;
-  const nonEmpty = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
-  if (!isObj(raw)) return fail("expected a JSON object");
-  if (!nonEmpty(raw.suiteId)) fail("missing suiteId");
-  if (expectedSuiteId !== undefined && raw.suiteId !== expectedSuiteId) {
-    fail(`suiteId "${String(raw.suiteId)}" does not match suite "${expectedSuiteId}"`);
-  }
-  if (!isObj(raw.model) || !nonEmpty(raw.model.provider) || !nonEmpty(raw.model.modelId)) {
-    fail("missing model.provider/model.modelId");
-  }
-  for (const k of ["passedCount", "totalCount", "passRate"]) if (!num(raw[k])) fail(`missing numeric ${k}`);
-  if (!isObj(raw.usage) || !num(raw.usage.inputTokens) || !num(raw.usage.outputTokens)) {
-    fail("missing usage.inputTokens/outputTokens");
-  }
-  if (!Array.isArray(raw.cases)) return fail("missing cases array");
-  if (raw.splitFilter !== "all" && raw.splitFilter !== "dev" && raw.splitFilter !== "holdout") {
-    fail('splitFilter must be "all", "dev", or "holdout"');
-  }
-  const seenCaseIds = new Set<string>();
-  for (const [i, cr] of (raw.cases as unknown[]).entries()) {
-    if (
-      !isObj(cr) ||
-      typeof cr.caseId !== "string" ||
-      typeof cr.passed !== "boolean" ||
-      (cr.split !== "dev" && cr.split !== "holdout")
-    ) {
-      return fail(`cases[${i}] needs caseId, passed, and split`);
-    }
-    if (!cr.caseId.trim()) fail(`cases[${i}] has an empty caseId`);
-    if (seenCaseIds.has(cr.caseId)) fail(`cases[${i}] repeats caseId "${cr.caseId}"`);
-    seenCaseIds.add(cr.caseId);
-    if (!nonEmpty(cr.promptInput)) fail(`cases[${i}] needs a non-empty promptInput`);
-    if (
-      !Array.isArray(cr.checks) ||
-      cr.checks.length === 0 ||
-      !cr.checks.every((r) => isObj(r) && isObj(r.check) && nonEmpty(r.check.kind))
-    ) {
-      fail(`cases[${i}] needs a non-empty checks array of { check: { kind } } entries`);
-    }
-    if (!isObj(cr.usage) || !num(cr.usage.inputTokens) || !num(cr.usage.outputTokens)) {
-      fail(`cases[${i}] needs usage.inputTokens and usage.outputTokens`);
-    }
-  }
-  return raw as unknown as EvalRunSummary;
+}
+
+function suiteError(code: string, err: unknown): never {
+  if (err instanceof EvalSuiteError) throw new AgentCliError(code, err.message);
+  throw err;
 }
 
 async function runEvalCommand(args: ParsedArgs, io: AgentCliIo, cwd: string): Promise<{ exit: number; body: unknown }> {
   const env = io.env ?? process.env;
+
+  // 1. Workspace config.
   const workspaceDir = resolve(cwd, requireFlag(args, "--workspace"));
   let config: ReturnType<typeof loadWorkspaceConfig>;
   try {
@@ -506,40 +620,39 @@ async function runEvalCommand(args: ParsedArgs, io: AgentCliIo, cwd: string): Pr
     throw new AgentCliError("invalid_workspace", err instanceof Error ? err.message : String(err));
   }
 
+  // 2. Suite.
   const suitePath = resolveWorkspaceFile(config.workspaceDir, requireFlag(args, "--suite"), "--suite");
   const suite = parseEvalSuite(readJsonFile(suitePath, "invalid_suite", "--suite"), relative(cwd, suitePath) || suitePath);
 
+  // 3. Agent folder path.
   const agentDirFlag = flagString(args, "--agent-dir");
   const agentDir = validateAgentDir(agentDirFlag ?? suite.agentDir, agentDirFlag ? "--agent-dir" : "suite agentDir");
 
+  // 4. Split: an empty selection fails before any proxy starts.
   const splitRaw = flagString(args, "--split") ?? "all";
   if (splitRaw !== "all" && splitRaw !== "dev" && splitRaw !== "holdout") {
     throw new AgentCliError("usage_error", `--split must be all, dev, or holdout (got ${splitRaw})`);
   }
   const split = splitRaw as "all" | EvalSplit;
+  try {
+    selectEvalCases(suite, split);
+  } catch (err) {
+    suiteError("invalid_suite", err);
+  }
 
-  const fixture = args.flags.get("--fixture-model") === true;
-  const executionMode = fixture ? "fixture-simulator" : "proxied-live";
-
+  // 5. Baseline file.
   const baselinePath = flagString(args, "--baseline");
   let baseline: EvalRunSummary | undefined;
   if (baselinePath !== undefined) {
     const baselineRaw = readJsonFile(resolve(cwd, baselinePath), "invalid_baseline", "--baseline");
-    // Fail fast, before any proxy starts: a fixture scorecard is not comparable with a live one.
-    if (
-      typeof baselineRaw === "object" &&
-      baselineRaw !== null &&
-      (baselineRaw as { executionMode?: unknown }).executionMode !== undefined &&
-      (baselineRaw as { executionMode?: unknown }).executionMode !== executionMode
-    ) {
-      throw new AgentCliError(
-        "invalid_baseline",
-        `baseline executionMode "${String((baselineRaw as { executionMode?: unknown }).executionMode)}" does not match this run ("${executionMode}")`,
-      );
+    try {
+      baseline = parseEvalRunSummary(baselineRaw, "--baseline");
+    } catch (err) {
+      suiteError("invalid_baseline", err);
     }
-    baseline = parseEvalRunSummary(baselineRaw, suite.id);
   }
 
+  // 6. --out pre-flight.
   const outRaw = flagString(args, "--out");
   let realOut: string | undefined;
   if (outRaw !== undefined) {
@@ -571,29 +684,32 @@ async function runEvalCommand(args: ParsedArgs, io: AgentCliIo, cwd: string): Pr
     }
   }
 
-  // Read-only vault view: only the agents folder is mounted, and FsGitVaultStore refuses writes into mounts.
-  const vault = new FsGitVaultStore(config.vaultDir, { readOnlyMounts: { agents: config.agentsDir } });
+  // 7. Load the agent through a read-only vault view (enforces ProviderPolicy and folder validity).
+  const vault = createReadOnlyEvalVault(config.vaultDir, config.agentsDir);
+  const agent = await loadAgentFolder(vault, agentDir, config.providerPolicy);
 
+  // 8. Baseline compatibility, still before any proxy or model call.
+  if (baseline !== undefined) {
+    const reason = checkEvalBaselineCompatibility(suite, split, agent.model, baseline);
+    if (reason !== undefined) throw new AgentCliError("invalid_baseline", reason);
+  }
+
+  // 9. Only now start the ephemeral loopback model proxy.
   let proxy: ModelProxyServer | undefined;
   let summary: EvalRunSummary;
   try {
-    let modelClient: ModelClient;
-    if (fixture) {
-      modelClient = createFixtureEvalModelClient();
-    } else {
-      proxy = await startModelProxyServer({
-        host: "127.0.0.1",
-        port: 0,
-        providers: config.providers,
-        env,
-        baseDir: config.workspaceDir,
-        upstream: io.upstream,
-        fetch: io.fetch,
-      });
-      io.onProxyStarted?.(proxy);
-      const grantToken = proxy.issueGrant({ workspace: config.workspace, policy: config.providerPolicy });
-      modelClient = new ModelProxyClient({ baseUrl: proxy.url, grantToken, fetch: io.fetch });
-    }
+    proxy = await startModelProxyServer({
+      host: "127.0.0.1",
+      port: 0,
+      providers: config.providers,
+      env,
+      baseDir: config.workspaceDir,
+      upstream: io.upstream,
+      fetch: io.fetch,
+    });
+    io.onProxyStarted?.(proxy);
+    const grantToken = proxy.issueGrant({ workspace: config.workspace, policy: config.providerPolicy });
+    const modelClient = new ModelProxyClient({ baseUrl: proxy.url, grantToken, fetch: io.fetch });
     summary = await runEvalSuite({
       suite,
       vault,
@@ -607,12 +723,11 @@ async function runEvalCommand(args: ParsedArgs, io: AgentCliIo, cwd: string): Pr
     await proxy?.close();
   }
 
-  const body = { ...summary, executionMode };
-  if (realOut) writeFileNoFollow(realOut, `${JSON.stringify(body, null, 2)}\n`, "--out");
+  if (realOut) writeFileNoFollow(realOut, `${JSON.stringify(summary, null, 2)}\n`, "--out");
   const pass = summary.comparison
     ? summary.comparison.decision === "keep"
     : summary.passedCount === summary.totalCount;
-  return { exit: pass ? AGENT_CLI_EXIT.ok : AGENT_CLI_EXIT.evalFailed, body };
+  return { exit: pass ? AGENT_CLI_EXIT.ok : AGENT_CLI_EXIT.evalFailed, body: summary };
 }
 
 // ---------------------------------------------------------------------------
@@ -672,17 +787,24 @@ export async function runAgentCli(argv: readonly string[], io: AgentCliIo = {}):
       case "items":
       case "item": {
         const apiUrl = parseApiUrl(requireFlag(args, "--api-url"));
+        const state = command === "items" ? flagString(args, "--state") : undefined;
+        if (state !== undefined && !VALID_ITEM_STATES.has(state)) {
+          throw new AgentCliError("usage_error", `invalid --state "${state}" (expected one of: ${ITEM_STATES.join(", ")})`);
+        }
         const token = resolveApiToken(args, io.env ?? process.env, cwd);
+        const limits: ApiLimits = {
+          timeoutMs: positiveOr(io.apiTimeoutMs, API_TIMEOUT_MS),
+          maxResponseBytes: positiveOr(io.maxApiResponseBytes, MAX_API_RESPONSE_BYTES),
+        };
         if (command === "status") {
-          print(await apiGet(apiUrl, "/api/status", token, fetchImpl));
+          print(await apiGet(apiUrl, "/api/status", token, fetchImpl, limits));
         } else if (command === "item") {
-          print(await apiGet(apiUrl, `/api/items/${encodeURIComponent(args.positionals[0]!)}`, token, fetchImpl));
+          print(await apiGet(apiUrl, `/api/items/${encodeURIComponent(args.positionals[0]!)}`, token, fetchImpl, limits));
         } else {
-          const body = (await apiGet(apiUrl, "/api/items", token, fetchImpl)) as { items?: unknown };
+          const body = (await apiGet(apiUrl, "/api/items", token, fetchImpl, limits)) as { items?: unknown };
           if (!Array.isArray(body?.items)) {
             throw new AgentCliError("api_invalid_json", "workspace API /api/items did not return an items array");
           }
-          const state = flagString(args, "--state");
           const items = state === undefined
             ? body.items
             : body.items.filter((it) => (it as { state?: unknown })?.state === state);

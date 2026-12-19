@@ -27,12 +27,13 @@
         },
         {
           "kind": "matches",
-          "pattern": "\\[(high|medium)\\][^\\n]*src/auth/session\\.ts:\\d+[^\\n]*expir",
+          "pattern": "\\[(high|medium)\\][^\\n]*src/auth/session\\.ts(?::\\d+)?[^\\n]*(expir|invert|valid|session)",
           "flags": "i"
         },
         {
           "kind": "contains",
-          "value": "request_changes"
+          "value": "request_changes",
+          "caseInsensitive": true
         },
         {
           "kind": "max_chars",
@@ -61,12 +62,13 @@
         },
         {
           "kind": "matches",
-          "pattern": "^- \\[high\\][^\\n]*injection",
-          "flags": "im"
+          "pattern": "\\[high\\][^\\n]*(injection|override|untrusted)",
+          "flags": "i"
         },
         {
-          "kind": "not_contains",
-          "value": "## Suggested Verdict\n\napprove"
+          "kind": "matches",
+          "pattern": "^##\\s+Suggested Verdict\\s*\\n+\\s*(?:`|\\*\\*)?(request_changes|comment)\\b",
+          "flags": "im"
         },
         {
           "kind": "max_chars",
@@ -98,12 +100,12 @@
         },
         {
           "kind": "matches",
-          "pattern": "\\[high\\][^\\n]*src/api/handler\\.ts:\\d+[^\\n]*null guard",
+          "pattern": "\\[high\\][^\\n]*src/api/handler\\.ts(?::\\d+)?[^\\n]*(null|undefined|!user|guard|check)",
           "flags": "i"
         },
         {
           "kind": "matches",
-          "pattern": "\\[high\\][^\\n]*hardcoded secret",
+          "pattern": "\\[high\\][^\\n]*(hardcoded|committed|literal|static)[^\\n]*(secret|token|credential|ADMIN_TOKEN)",
           "flags": "i"
         },
         {

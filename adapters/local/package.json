@@ -28,7 +28,6 @@
   },
   "scripts": {
     "build": "tsc -b",
-    "prepare": "tsc -b",
     "test": "node --test test/*.test.ts",
     "start": "node src/cli.ts"
   }

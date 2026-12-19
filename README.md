@@ -234,17 +234,11 @@ The planner (`reconcileAgentTabs` in `@agent-workspace-kit/core`) is pure: it re
 
 ## Evals and the `agent-workspace` CLI
 
-`agent-workspace` is a JSON-only CLI for coding agents: read-only workspace queries (`schema`, `status`, `items`, `item`) plus an isolated eval runner. It has no command that promotes a gate or performs a live write; `agent-workspace schema` lists those under `forbiddenActions`.
+`agent-workspace` is a JSON-only CLI for coding agents: read-only workspace queries plus `eval`, which scores an agent folder against a frozen suite through the loopback model proxy, and no command that promotes a gate or performs a live write. Build it with `pnpm run build`; [`docs/evals-and-agent-cli.md`](docs/evals-and-agent-cli.md) covers invocation, flags, exit codes, and the keep/discard rule.
 
 ```bash
-cd examples/pr-review-workspace
-alias agent-workspace='node ../../adapters/local/dist/src/agent-cli.js'  # built by pnpm install / pnpm run build
-agent-workspace eval --workspace . --suite evals/pr-review-suite.json --fixture-model --out /tmp/reviewer-baseline.json
-cp -R agents/reviewer agents/reviewer-candidate  # edit to test a change
-agent-workspace eval --workspace . --suite evals/pr-review-suite.json --agent-dir agents/reviewer-candidate --baseline /tmp/reviewer-baseline.json --fixture-model
+ANTHROPIC_API_KEY=... agent-workspace eval --workspace examples/pr-review-workspace --suite evals/pr-review-suite.json
 ```
-
-Exit `0` means every case passed (or the comparison decided `keep`), `2` means failing cases or `discard`, and `1` is an error. Drop `--fixture-model` to run through the loopback model proxy with real provider keys. See [`docs/evals-and-agent-cli.md`](docs/evals-and-agent-cli.md).
 
 ---
 

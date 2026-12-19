@@ -14,7 +14,7 @@
  */
 import { buildAgentSystemPrompt, loadAgentFolder } from "./agent-folder.ts";
 import { normalizeVaultPath, type ModelClient, type VaultStore } from "./runtime.ts";
-import type { GateEvalSummary, ModelRef, ProviderPolicy, TokenUsage } from "./types.ts";
+import type { ModelRef, ProviderPolicy, TokenUsage } from "./types.ts";
 
 export type EvalSplit = "dev" | "holdout";
 
@@ -273,6 +273,141 @@ export function parseEvalSuite(raw: unknown, where = "eval suite"): EvalSuite {
   };
 }
 
+function isSplitFilter(raw: unknown): raw is "all" | EvalSplit {
+  return raw === "all" || raw === "dev" || raw === "holdout";
+}
+
+function requireNonNegativeNumber(rec: PlainRecord, key: string, where: string): number {
+  const value = own(rec, key);
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new EvalSuiteError(`${where} requires a finite non-negative number "${key}"`);
+  }
+  return value;
+}
+
+function optionalString(rec: PlainRecord, key: string, where: string): string | undefined {
+  const value = own(rec, key);
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") throw new EvalSuiteError(`${where}: "${key}" must be a string`);
+  return value;
+}
+
+function parseUsage(raw: unknown, where: string): TokenUsage {
+  if (!isPlainObject(raw)) throw new EvalSuiteError(`${where} requires a "usage" object`);
+  const usageWhere = `${where} usage`;
+  const inputTokens = requireNonNegativeNumber(raw, "inputTokens", usageWhere);
+  const outputTokens = requireNonNegativeNumber(raw, "outputTokens", usageWhere);
+  const estimatedCostUsd =
+    own(raw, "estimatedCostUsd") === undefined ? undefined : requireNonNegativeNumber(raw, "estimatedCostUsd", usageWhere);
+  return { inputTokens, outputTokens, ...(estimatedCostUsd !== undefined ? { estimatedCostUsd } : {}) };
+}
+
+function parseCheckResult(raw: unknown, where: string): EvalCheckResult {
+  if (!isPlainObject(raw)) throw new EvalSuiteError(`${where} must be a JSON object`);
+  const check = parseCheck(own(raw, "check"), `${where} check`);
+  const passed = optionalBoolean(raw, "passed", where) ?? false;
+  const detail = optionalString(raw, "detail", where) ?? "";
+  return { check, passed, detail };
+}
+
+function parseCaseResult(raw: unknown, where: string): EvalCaseResult {
+  if (!isPlainObject(raw)) throw new EvalSuiteError(`${where} must be a JSON object`);
+  const caseId = requireNonEmptyString(raw, "caseId", where);
+  const caseWhere = `${where} ("${caseId}")`;
+  const passed = own(raw, "passed");
+  if (typeof passed !== "boolean") throw new EvalSuiteError(`${caseWhere} requires a boolean "passed"`);
+  const split = own(raw, "split");
+  if (split !== "dev" && split !== "holdout") {
+    throw new EvalSuiteError(`${caseWhere} has invalid split "${String(split)}" (expected "dev" or "holdout")`);
+  }
+  const promptInput = requireNonEmptyString(raw, "promptInput", caseWhere);
+  const checksRaw = own(raw, "checks");
+  if (!Array.isArray(checksRaw) || checksRaw.length === 0) {
+    throw new EvalSuiteError(`${caseWhere} requires a non-empty "checks" array`);
+  }
+  const checks = checksRaw.map((r, i) => parseCheckResult(r, `${caseWhere} checks[${i}]`));
+  const usage = parseUsage(own(raw, "usage"), caseWhere);
+  return {
+    caseId,
+    title: optionalString(raw, "title", caseWhere) ?? caseId,
+    split,
+    promptInput,
+    passed,
+    output: optionalString(raw, "output", caseWhere) ?? "",
+    checks,
+    usage,
+  };
+}
+
+/**
+ * Validate a raw JSON value (a saved scorecard) as an `EvalRunSummary` baseline.
+ * Fields a comparison depends on (suite, model, split filter, counts, usage, and
+ * each case's ID, result, split, prompt, checks, and usage) are validated
+ * strictly, with every check re-parsed through the suite check schema.
+ * Descriptive fields (`agentName`, `agentDir`, `runAt`, `title`, `output`,
+ * check `passed`/`detail`) are optional; `splitBreakdown` is recomputed from
+ * the cases and a stored `comparison` is dropped. Extra keys are ignored, and
+ * every read is an own-property read.
+ */
+export function parseEvalRunSummary(raw: unknown, where = "eval scorecard"): EvalRunSummary {
+  if (!isPlainObject(raw)) throw new EvalSuiteError(`${where} must be a JSON object`);
+  const suiteId = requireNonEmptyString(raw, "suiteId", where);
+  const modelRaw = own(raw, "model");
+  if (!isPlainObject(modelRaw)) throw new EvalSuiteError(`${where} requires a "model" object`);
+  const model: ModelRef = {
+    provider: requireNonEmptyString(modelRaw, "provider", `${where} model`),
+    modelId: requireNonEmptyString(modelRaw, "modelId", `${where} model`),
+  };
+  const splitFilter = own(raw, "splitFilter");
+  if (!isSplitFilter(splitFilter)) {
+    throw new EvalSuiteError(`${where} has invalid splitFilter "${String(splitFilter)}" (expected "all", "dev", or "holdout")`);
+  }
+  const passedCount = requireNonNegativeNumber(raw, "passedCount", where);
+  const totalCount = requireNonNegativeNumber(raw, "totalCount", where);
+  const passRate = requireNonNegativeNumber(raw, "passRate", where);
+  const usage = parseUsage(own(raw, "usage"), where);
+  const casesRaw = own(raw, "cases");
+  if (!Array.isArray(casesRaw)) throw new EvalSuiteError(`${where} requires a "cases" array`);
+  const seen = new Set<string>();
+  const cases = casesRaw.map((c, i) => {
+    const parsed = parseCaseResult(c, `${where} cases[${i}]`);
+    if (seen.has(parsed.caseId)) {
+      throw new EvalSuiteError(`${where} has duplicate caseId "${parsed.caseId}"`);
+    }
+    seen.add(parsed.caseId);
+    return parsed;
+  });
+  return {
+    suiteId,
+    agentName: optionalString(raw, "agentName", where) ?? "",
+    agentDir: optionalString(raw, "agentDir", where) ?? "",
+    model,
+    splitFilter,
+    runAt: optionalString(raw, "runAt", where) ?? "",
+    passedCount,
+    totalCount,
+    passRate,
+    splitBreakdown: { dev: splitStats(cases, "dev"), holdout: splitStats(cases, "holdout") },
+    usage,
+    cases,
+  };
+}
+
+/**
+ * The suite cases a run with `splitFilter` covers (a case without `split` is
+ * `dev`). Throws `EvalSuiteError` on an invalid filter or when no case matches.
+ */
+export function selectEvalCases(suite: EvalSuite, splitFilter: "all" | EvalSplit = "all"): readonly EvalCase[] {
+  if (!isSplitFilter(splitFilter)) {
+    throw new EvalSuiteError(`invalid split filter "${String(splitFilter)}"`);
+  }
+  const selected = suite.cases.filter((c) => splitFilter === "all" || (c.split ?? "dev") === splitFilter);
+  if (selected.length === 0) {
+    throw new EvalSuiteError(`suite "${suite.id}" has no cases for split "${splitFilter}"`);
+  }
+  return selected;
+}
+
 // ---------------------------------------------------------------------------
 // Grading
 // ---------------------------------------------------------------------------
@@ -325,15 +460,99 @@ export function evaluateOutput(output: string, checks: readonly EvalCheck[]): re
 // Comparison
 // ---------------------------------------------------------------------------
 
-/** Order-independent JSON for one flat `EvalCheck` object (keys sorted). */
+/**
+ * Order-independent JSON for one flat `EvalCheck` object: keys sorted, and keys
+ * whose value is `undefined` dropped (so `{ caseInsensitive: undefined }` equals
+ * an omitted key, as it does after a JSON round trip).
+ */
 function canonicalCheck(check: EvalCheck): string {
   const rec = check as unknown as Record<string, unknown>;
-  return JSON.stringify(Object.keys(rec).sort().map((k) => [k, rec[k]]));
+  return JSON.stringify(
+    Object.keys(rec)
+      .filter((k) => rec[k] !== undefined)
+      .sort()
+      .map((k) => [k, rec[k]]),
+  );
 }
 
-/** Same checks, in the same order, ignoring key order inside each check. */
-function sameChecks(a: readonly EvalCheckResult[], b: readonly EvalCheckResult[]): boolean {
-  return a.length === b.length && a.every((r, i) => canonicalCheck(r.check) === canonicalCheck(b[i]!.check));
+/** Same checks, in the same order, ignoring key order and undefined keys inside each check. */
+function sameChecks(a: readonly EvalCheck[], b: readonly EvalCheck[]): boolean {
+  return a.length === b.length && a.every((check, i) => canonicalCheck(check) === canonicalCheck(b[i]!));
+}
+
+interface ComparableCase {
+  readonly split: EvalSplit;
+  readonly promptInput: string;
+  readonly checks: readonly EvalCheck[];
+}
+
+/** Names of the frozen fields (`split`, `promptInput`, `checks`) that differ between two cases. */
+function changedCaseFields(a: ComparableCase, b: ComparableCase): string[] {
+  const changed: string[] = [];
+  if (a.split !== b.split) changed.push("split");
+  if (a.promptInput !== b.promptInput) changed.push("promptInput");
+  if (!sameChecks(a.checks, b.checks)) changed.push("checks");
+  return changed;
+}
+
+function resultChecks(c: EvalCaseResult): readonly EvalCheck[] {
+  return c.checks.map((r) => r.check);
+}
+
+/**
+ * Pre-run check that `baseline` can be compared with a run of `suite` on
+ * `model` with `splitFilter`. Returns `undefined` when compatible, or a reason
+ * when the baseline's suite, model, split filter, case set, or any matched
+ * case's `split`, `promptInput`, or `checks` differ. Never throws: an invalid
+ * or empty split selection is also returned as a reason.
+ */
+export function checkEvalBaselineCompatibility(
+  suite: EvalSuite,
+  splitFilter: "all" | EvalSplit,
+  model: ModelRef,
+  baseline: EvalRunSummary,
+): string | undefined {
+  if (baseline.suiteId !== suite.id) {
+    return `baseline suite "${baseline.suiteId}" does not match suite "${suite.id}"`;
+  }
+  if (baseline.model.provider !== model.provider || baseline.model.modelId !== model.modelId) {
+    return `baseline model "${baseline.model.provider}/${baseline.model.modelId}" does not match model "${model.provider}/${model.modelId}"`;
+  }
+  if (baseline.splitFilter !== splitFilter) {
+    return `baseline split "${baseline.splitFilter}" does not match split "${String(splitFilter)}"`;
+  }
+  const baselineById = new Map<string, EvalCaseResult>();
+  for (const c of baseline.cases) {
+    if (baselineById.has(c.caseId)) return `baseline repeats caseId "${c.caseId}"; each case must appear once`;
+    baselineById.set(c.caseId, c);
+  }
+  let selected: readonly EvalCase[];
+  try {
+    selected = selectEvalCases(suite, splitFilter);
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+  const missing = selected.filter((c) => !baselineById.has(c.id)).map((c) => c.id);
+  if (selected.length === 0 || baseline.cases.length !== selected.length || missing.length > 0) {
+    const missingNote = missing.length > 0 ? `; missing ${missing.join(", ")}` : "";
+    return (
+      `baseline covers ${baseline.cases.length} case(s) but split "${splitFilter}" of suite "${suite.id}" ` +
+      `selects ${selected.length}${missingNote}`
+    );
+  }
+  const mismatches: string[] = [];
+  for (const c of selected) {
+    const base = baselineById.get(c.id)!;
+    const changed = changedCaseFields(
+      { split: c.split ?? "dev", promptInput: c.promptInput, checks: c.checks },
+      { split: base.split, promptInput: base.promptInput, checks: resultChecks(base) },
+    );
+    if (changed.length > 0) mismatches.push(`${c.id} (${changed.join(", ")})`);
+  }
+  if (mismatches.length > 0) {
+    return `suite cases changed since the baseline: ${mismatches.join("; ")}; rerun the baseline on the current suite`;
+  }
+  return undefined;
 }
 
 function totalTokens(usage: TokenUsage): number {
@@ -348,8 +567,10 @@ function totalTokens(usage: TokenUsage): number {
  * computed over the matched cases.
  *   1. any previously passing case now fails (dev or holdout) -> discard
  *   2. else any previously failing case now passes -> keep
- *   3. else all candidate cases pass and total tokens strictly drop -> keep
+ *   3. else all candidate cases pass and input tokens strictly drop -> keep
+ *      (input tokens only, so live output-token noise never triggers `keep`)
  *   4. otherwise -> discard (no measured gain)
+ * `tokenDelta` still reports the input + output token change.
  */
 export function compareEvalRuns(baseline: EvalRunSummary, candidate: EvalRunSummary): EvalComparison {
   const baselineById = new Map(baseline.cases.map((c) => [c.caseId, c] as const));
@@ -361,6 +582,8 @@ export function compareEvalRuns(baseline: EvalRunSummary, candidate: EvalRunSumm
   let candPassed = 0;
   let baseTokens = 0;
   let candTokens = 0;
+  let baseInputTokens = 0;
+  let candInputTokens = 0;
   const seenCandidateIds = new Set<string>();
   let duplicateCandidateId: string | undefined;
   const contentMismatches: string[] = [];
@@ -373,15 +596,17 @@ export function compareEvalRuns(baseline: EvalRunSummary, candidate: EvalRunSumm
     const base = baselineById.get(cand.caseId);
     if (!base) continue;
     sharedCount += 1;
-    const changed: string[] = [];
-    if (base.split !== cand.split) changed.push("split");
-    if (base.promptInput !== cand.promptInput) changed.push("promptInput");
-    if (!sameChecks(base.checks, cand.checks)) changed.push("checks");
+    const changed = changedCaseFields(
+      { split: base.split, promptInput: base.promptInput, checks: resultChecks(base) },
+      { split: cand.split, promptInput: cand.promptInput, checks: resultChecks(cand) },
+    );
     if (changed.length > 0) contentMismatches.push(`${cand.caseId} (${changed.join(", ")})`);
     if (base.passed) basePassed += 1;
     if (cand.passed) candPassed += 1;
     baseTokens += totalTokens(base.usage);
     candTokens += totalTokens(cand.usage);
+    baseInputTokens += base.usage.inputTokens;
+    candInputTokens += cand.usage.inputTokens;
     if (base.passed && !cand.passed) {
       regressedCaseIds.push(cand.caseId);
       if (cand.split === "holdout" || base.split === "holdout") holdoutRegressedCaseIds.push(cand.caseId);
@@ -393,6 +618,7 @@ export function compareEvalRuns(baseline: EvalRunSummary, candidate: EvalRunSumm
   const passedDelta = candPassed - basePassed;
   const passRateDelta = sharedCount === 0 ? 0 : (candPassed - basePassed) / sharedCount;
   const tokenDelta = candTokens - baseTokens;
+  const inputTokenDelta = candInputTokens - baseInputTokens;
   const base = { passedDelta, passRateDelta, tokenDelta, regressedCaseIds, improvedCaseIds, holdoutRegressedCaseIds };
 
   if (baseline.suiteId !== candidate.suiteId) {
@@ -463,11 +689,11 @@ export function compareEvalRuns(baseline: EvalRunSummary, candidate: EvalRunSumm
       reason: `improved case(s) with zero regressions: ${improvedCaseIds.join(", ")}`,
     };
   }
-  if (candPassed === sharedCount && tokenDelta < 0) {
+  if (candPassed === sharedCount && inputTokenDelta < 0) {
     return {
       ...base,
       decision: "keep",
-      reason: `all cases pass with ${-tokenDelta} fewer tokens (simpler/cheaper tie-breaker)`,
+      reason: `all cases pass with ${-inputTokenDelta} fewer input tokens (simpler/cheaper prompt tie-breaker)`,
     };
   }
   return {
@@ -477,19 +703,6 @@ export function compareEvalRuns(baseline: EvalRunSummary, candidate: EvalRunSumm
       candPassed === sharedCount
         ? "no measured gain: same results and not cheaper"
         : "no measured gain: same results with failing cases",
-  };
-}
-
-/** Map a full `EvalRunSummary` to the compact advisory summary attached to a gate. */
-export function toGateEvalSummary(run: EvalRunSummary): GateEvalSummary {
-  return {
-    suiteId: run.suiteId,
-    runAt: run.runAt,
-    passedCount: run.passedCount,
-    totalCount: run.totalCount,
-    passRate: run.passRate,
-    ...(run.splitBreakdown.holdout.totalCount > 0 ? { holdoutPassRate: run.splitBreakdown.holdout.passRate } : {}),
-    ...(run.comparison !== undefined ? { decision: run.comparison.decision } : {}),
   };
 }
 
@@ -526,21 +739,12 @@ export async function runEvalSuite(options: RunEvalSuiteOptions): Promise<EvalRu
   const { suite, vault, modelClient, providerPolicy } = options;
   const now = options.now ?? (() => new Date());
   const splitFilter = options.split ?? "all";
-  if (splitFilter !== "all" && splitFilter !== "dev" && splitFilter !== "holdout") {
-    throw new EvalSuiteError(`invalid split filter "${String(splitFilter)}"`);
-  }
+  const selected = selectEvalCases(suite, splitFilter);
 
   const agentDir = options.agentDir ?? suite.agentDir;
   // loadAgentFolder enforces the provider policy before any model call.
   const agent = await loadAgentFolder(vault, agentDir, providerPolicy);
   const system = buildAgentSystemPrompt(agent);
-
-  const selected = suite.cases.filter(
-    (c) => splitFilter === "all" || (c.split ?? "dev") === splitFilter,
-  );
-  if (selected.length === 0) {
-    throw new EvalSuiteError(`suite "${suite.id}" has no cases for split "${splitFilter}"`);
-  }
 
   const runAt = now().toISOString();
   const cases: EvalCaseResult[] = [];

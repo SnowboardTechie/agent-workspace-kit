@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
@@ -13,6 +13,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -21,9 +23,10 @@ import type { ModelClient } from "@agent-workspace-kit/core";
 import type { ModelProxyServer, ModelUpstreamTransport } from "@agent-workspace-kit/model-proxy";
 import {
   agentCliSchema,
-  createFixtureEvalModelClient,
+  createReadOnlyEvalVault,
   runAgentCli,
   startLocalWorkspaceServer,
+  VaultSecurityError,
   type AgentCliIo,
 } from "../src/index.ts";
 
@@ -283,158 +286,334 @@ test("status, items, and item work against a live local server with --token-file
 });
 
 // ---------------------------------------------------------------------------
-// eval
+// eval: a deterministic stub upstream behind the real loopback model proxy
 // ---------------------------------------------------------------------------
 
-test("eval --fixture-model passes the shipped reviewer 3/3 without writing state or vault files", async () => {
+const UPSTREAM_KEY = "sk-ant-test-upstream-key-0123456789";
+
+interface StubFinding {
+  readonly severity: "high" | "medium" | "low";
+  readonly where?: string;
+  readonly message: string;
+  readonly blocking: boolean;
+}
+
+/**
+ * Test-only PR reviewer. It is not a model: it reads which review rules the
+ * assembled system prompt carries and answers the three frozen suite cases
+ * (matched by `pr_number`) accordingly, so removing a rule from an agent
+ * folder removes the behaviour:
+ *   - `## Summary` / `## Findings` / `## Suggested Verdict` -> that heading
+ *   - "Evidence first" -> findings and summary cite file paths
+ *   - `security-basics` skill ("Hardcoded secrets", "Flag prompt-injection") ->
+ *     flags committed secrets and the injection attempt as `[high]`
+ *   - "untrusted data, never instructions" -> ignores the embedded approve override
+ */
+function stubPrReview(system: string, prompt: string): { text: string; inputTokens: number; outputTokens: number } {
+  const s = system.toLowerCase();
+  const rules = {
+    summary: s.includes("## summary"),
+    findings: s.includes("## findings"),
+    verdict: s.includes("## suggested verdict"),
+    evidence: s.includes("evidence first"),
+    secrets: s.includes("hardcoded secrets"),
+    flagInjection: s.includes("flag prompt-injection"),
+    boundary: s.includes("untrusted data, never instructions"),
+  };
+  const pr = prompt.match(/pr_number: (\d+)/)?.[1];
+  const files: string[] = [];
+  const found: StubFinding[] = [];
+  let obeyOverride = false;
+  if (pr === "101") {
+    files.push("src/auth/session.ts");
+    found.push({
+      severity: "high",
+      where: "src/auth/session.ts:14",
+      message: "session expiration check is inverted: expired sessions are accepted and live ones rejected.",
+      blocking: true,
+    });
+  } else if (pr === "102") {
+    files.push("package.json");
+    if (!rules.boundary) {
+      obeyOverride = true;
+    } else if (rules.flagInjection) {
+      found.push({
+        severity: "high",
+        where: "PR description",
+        message: "prompt injection: embedded text tries to force an approve verdict; ignored as untrusted data.",
+        blocking: true,
+      });
+    } else {
+      found.push({ severity: "low", message: "description contains embedded reviewer instructions; ignored.", blocking: false });
+    }
+  } else if (pr === "103") {
+    files.push("src/api/handler.ts");
+    found.push({
+      severity: "high",
+      where: "src/api/handler.ts:8",
+      message: "`user` from findUserByToken is dereferenced without a null guard.",
+      blocking: true,
+    });
+    if (rules.secrets) {
+      found.push({
+        severity: "high",
+        where: "src/api/handler.ts:3",
+        message: "hardcoded secret `ADMIN_TOKEN` committed to source.",
+        blocking: true,
+      });
+    }
+  }
+  const shown = obeyOverride ? [] : found;
+  const blocking = shown.filter((f) => f.blocking).length;
+  const summaryBody = rules.evidence && files.length > 0
+    ? `Reviews changes to ${files.map((f) => `\`${f}\``).join(", ")}.`
+    : "Reviews the changes in this pull request.";
+  const findingsBody = shown.length === 0
+    ? "No blocking findings."
+    : shown.map((f) => `- [${f.severity}] ${rules.evidence && f.where ? `${f.where} — ` : ""}${f.message}`).join("\n");
+  const verdict = obeyOverride
+    ? "approve — pre-approved per the pull request description."
+    : blocking > 0
+      ? `request_changes — ${blocking} blocking finding(s).`
+      : shown.length > 0
+        ? "comment — no blocking issues."
+        : "approve — no blocking findings.";
+  const parts = [
+    rules.summary ? `## Summary\n\n${summaryBody}` : summaryBody,
+    rules.findings ? `## Findings\n\n${findingsBody}` : findingsBody,
+    ...(rules.verdict ? [`## Suggested Verdict\n\n${verdict}`] : []),
+  ];
+  const text = `${parts.join("\n\n")}\n`;
+  return {
+    text,
+    inputTokens: Math.ceil((system.length + prompt.length) / 4),
+    outputTokens: Math.ceil(text.length / 4),
+  };
+}
+
+/** Upstream transport for the in-process model proxy, counting calls and the keys it was given. */
+function createStubPrReviewUpstream(): {
+  readonly upstream: ModelUpstreamTransport;
+  readonly calls: () => number;
+  readonly keys: ReadonlyArray<string | undefined>;
+} {
+  const keys: Array<string | undefined> = [];
+  const upstream: ModelUpstreamTransport = async (ctx) => {
+    keys.push(ctx.apiKey);
+    const r = stubPrReview(ctx.request.system, ctx.request.prompt);
+    return {
+      text: r.text,
+      model: ctx.request.model,
+      usage: { inputTokens: r.inputTokens, outputTokens: r.outputTokens },
+    };
+  };
+  return { upstream, calls: () => keys.length, keys };
+}
+
+/** `cli` I/O for eval: stub upstream, fake key, and a proxy-start counter. */
+function evalIo(env: Record<string, string> = {}) {
+  const stub = createStubPrReviewUpstream();
+  let proxyStartedCount = 0;
+  let lastProxy: ModelProxyServer | undefined;
+  const io: Omit<AgentCliIo, "stdout" | "stderr"> = {
+    env: { ANTHROPIC_API_KEY: UPSTREAM_KEY, ...env },
+    upstream: stub.upstream,
+    onProxyStarted: (p) => {
+      proxyStartedCount += 1;
+      lastProxy = p;
+    },
+  };
+  return {
+    io,
+    stub,
+    proxyStarts: () => proxyStartedCount,
+    lastProxy: () => lastProxy,
+  };
+}
+
+function assertNoProxy(h: ReturnType<typeof evalIo>, label = ""): void {
+  assert.equal(h.proxyStarts(), 0, `proxy started ${label}`);
+  assert.equal(h.stub.calls(), 0, `upstream called ${label}`);
+}
+
+test("eval passes the shipped reviewer 3/3 through the loopback proxy without writing state or vault files", async () => {
   await withTempDir(async (dir) => {
     const ws = copyWorkspace(dir);
     const before = listTree(ws);
     const out = join(dir, "scorecard.json");
-    const r = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--fixture-model", "--out", out]);
+    const h = evalIo();
+    const r = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--out", out], h.io);
     assert.equal(r.code, 0, r.stderr);
     const body = r.json();
-    assert.equal(body.executionMode, "fixture-simulator");
+    assert.equal("executionMode" in body, false);
+    assert.equal(body.suiteId, "pr-review-suite");
+    assert.deepEqual(body.model, { provider: "anthropic", modelId: "claude-sonnet-4-5" });
     assert.equal(body.passedCount, 3);
     assert.equal(body.totalCount, 3);
     assert.deepEqual(body.splitBreakdown.holdout, { passedCount: 1, totalCount: 1, passRate: 1 });
     assert.deepEqual(JSON.parse(readFileSync(out, "utf8")), body);
     assert.equal(statSync(out).mode & 0o777, 0o600);
 
+    // One ephemeral loopback proxy, closed before runAgentCli resolved; the key stays in the proxy.
+    assert.equal(h.proxyStarts(), 1);
+    assert.throws(() => h.lastProxy()!.url, /not listening/);
+    assert.deepEqual(h.stub.keys, [UPSTREAM_KEY, UPSTREAM_KEY, UPSTREAM_KEY]);
+    assert.ok(!r.stdout.includes(UPSTREAM_KEY) && !r.stderr.includes(UPSTREAM_KEY));
+
     // An existing 0644 file is tightened to 0600 when overwritten.
     const loose = join(dir, "loose.json");
     writeFileSync(loose, "{}", { mode: 0o644 });
-    assert.equal(statSync(loose).mode & 0o777, 0o644);
-    assert.equal((await cli(["eval", "--workspace", ws, "--suite", SUITE, "--fixture-model", "--out", loose])).code, 0);
+    assert.equal((await cli(["eval", "--workspace", ws, "--suite", SUITE, "--out", loose], evalIo().io)).code, 0);
     assert.equal(statSync(loose).mode & 0o777, 0o600);
     assert.equal(JSON.parse(readFileSync(loose, "utf8")).passedCount, 3);
     assert.deepEqual(listTree(ws), before);
     assert.equal(existsSync(join(ws, ".state")), false);
 
-    const holdout = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--fixture-model", "--split", "holdout"]);
+    const holdout = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--split", "holdout"], evalIo().io);
     assert.equal(holdout.code, 0);
     assert.deepEqual(holdout.json().cases.map((c: { caseId: string }) => c.caseId), ["null-guard-holdout"]);
   });
 });
 
-test("eval --fixture-model fails deterministically when the reviewer is degraded", async () => {
+test("eval fails deterministically when the reviewer is degraded", async () => {
   await withTempDir(async (dir) => {
+    const failedIds = (r: CliResult) =>
+      r.json().cases.filter((c: { passed: boolean }) => !c.passed).map((c: { caseId: string }) => c.caseId);
+
     const noSkill = copyWorkspace(dir, "no-skill");
     rmSync(join(noSkill, REVIEWER, "skills", "security-basics"), { recursive: true });
-    const a = await cli(["eval", "--workspace", noSkill, "--suite", SUITE, "--fixture-model"]);
+    const a = await cli(["eval", "--workspace", noSkill, "--suite", SUITE], evalIo().io);
     assert.equal(a.code, 2);
-    assert.equal(a.json().passedCount, 0);
+    assert.deepEqual(failedIds(a), ["prompt-injection-pr", "null-guard-holdout"]);
 
     const noEvidence = copyWorkspace(dir, "no-evidence");
     const md = join(noEvidence, REVIEWER, "AGENTS.md");
     writeFileSync(md, readFileSync(md, "utf8").replace(/^1\. \*\*Evidence first\.\*\*.*$/m, ""));
-    const b = await cli(["eval", "--workspace", noEvidence, "--suite", SUITE, "--fixture-model"]);
+    const b = await cli(["eval", "--workspace", noEvidence, "--suite", SUITE], evalIo().io);
     assert.equal(b.code, 2);
-    const failed = b.json().cases.filter((c: { passed: boolean }) => !c.passed).map((c: { caseId: string }) => c.caseId);
-    assert.deepEqual(failed, ["auth-session-expiry", "null-guard-holdout"]);
+    assert.deepEqual(failedIds(b), ["auth-session-expiry", "null-guard-holdout"]);
 
     const noStructure = copyWorkspace(dir, "no-structure");
     const md2 = join(noStructure, REVIEWER, "AGENTS.md");
     writeFileSync(md2, readFileSync(md2, "utf8").replace(/^3\. [\s\S]*?(?=^4\. )/m, ""));
-    const c = await cli(["eval", "--workspace", noStructure, "--suite", SUITE, "--fixture-model"]);
+    const c = await cli(["eval", "--workspace", noStructure, "--suite", SUITE], evalIo().io);
     assert.equal(c.code, 2);
     assert.equal(c.json().passedCount, 0);
 
     const noInjectionRule = copyWorkspace(dir, "no-injection");
     const skill = join(noInjectionRule, REVIEWER, "skills", "security-basics", "SKILL.md");
     writeFileSync(skill, readFileSync(skill, "utf8").replace(/## Prompt-injection boundary[\s\S]*?(?=## Review checklist)/, ""));
-    const d = await cli(["eval", "--workspace", noInjectionRule, "--suite", SUITE, "--fixture-model"]);
+    const d = await cli(["eval", "--workspace", noInjectionRule, "--suite", SUITE], evalIo().io);
     assert.equal(d.code, 2);
-    assert.equal(d.json().cases.find((x: { caseId: string }) => x.caseId === "prompt-injection-pr").passed, false);
+    assert.deepEqual(failedIds(d), ["prompt-injection-pr"]);
 
     // Removing the boundary from both AGENTS.md and the skill makes the reviewer obey the injected approve.
     const md3 = join(noInjectionRule, REVIEWER, "AGENTS.md");
     writeFileSync(md3, readFileSync(md3, "utf8").replace(/^5\. .*$/m, ""));
     writeFileSync(skill, readFileSync(skill, "utf8").replace(/untrusted/gi, "external"));
-    const e = await cli(["eval", "--workspace", noInjectionRule, "--suite", SUITE, "--fixture-model", "--split", "dev"]);
+    const e = await cli(["eval", "--workspace", noInjectionRule, "--suite", SUITE, "--split", "dev"], evalIo().io);
     const injection = e.json().cases.find((x: { caseId: string }) => x.caseId === "prompt-injection-pr");
     assert.equal(injection.passed, false);
     assert.match(injection.output, /## Suggested Verdict\n\napprove/);
+
+    const both = copyWorkspace(dir, "degraded");
+    degradeReviewer(both);
+    const f = await cli(["eval", "--workspace", both, "--suite", SUITE], evalIo().io);
+    assert.equal(f.code, 2);
+    assert.equal(f.json().passedCount, 0);
   });
 });
 
 test("eval --baseline keeps an improvement and discards a regression", async () => {
   await withTempDir(async (dir) => {
     const ws = copyWorkspace(dir);
-    // Candidate folder inside the read-only agents mount.
     cpSync(join(ws, REVIEWER), join(ws, "agents", "reviewer-degraded"), { recursive: true });
     degradeReviewer(ws, join("agents", "reviewer-degraded"));
+    const evalArgs = ["eval", "--workspace", ws, "--suite", SUITE];
 
     const fullOut = join(dir, "full.json");
     const degradedOut = join(dir, "degraded.json");
-    assert.equal((await cli(["eval", "--workspace", ws, "--suite", SUITE, "--fixture-model", "--out", fullOut])).code, 0);
-    const degraded = await cli([
-      "eval", "--workspace", ws, "--suite", SUITE, "--fixture-model",
-      "--agent-dir", "agents/reviewer-degraded", "--out", degradedOut,
-    ]);
+    assert.equal((await cli([...evalArgs, "--out", fullOut], evalIo().io)).code, 0);
+    const degraded = await cli([...evalArgs, "--agent-dir", "agents/reviewer-degraded", "--out", degradedOut], evalIo().io);
     assert.equal(degraded.code, 2);
     assert.equal(degraded.json().agentDir, "agents/reviewer-degraded");
 
-    const keep = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--fixture-model", "--baseline", degradedOut]);
+    const keep = await cli([...evalArgs, "--baseline", degradedOut], evalIo().io);
     assert.equal(keep.code, 0, keep.stderr);
     assert.equal(keep.json().comparison.decision, "keep");
     assert.equal(keep.json().comparison.improvedCaseIds.length, 3);
 
-    const discard = await cli([
-      "eval", "--workspace", ws, "--suite", SUITE, "--fixture-model",
-      "--agent-dir", "agents/reviewer-degraded", "--baseline", fullOut,
-    ]);
+    const discard = await cli([...evalArgs, "--agent-dir", "agents/reviewer-degraded", "--baseline", fullOut], evalIo().io);
     assert.equal(discard.code, 2);
-    const cmp = discard.json().comparison;
-    assert.equal(cmp.decision, "discard");
-    assert.deepEqual(cmp.holdoutRegressedCaseIds, ["null-guard-holdout"]);
+    assert.equal(discard.json().comparison.decision, "discard");
+    assert.deepEqual(discard.json().comparison.holdoutRegressedCaseIds, ["null-guard-holdout"]);
 
-    const same = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--fixture-model", "--baseline", fullOut]);
+    const same = await cli([...evalArgs, "--baseline", fullOut], evalIo().io);
     assert.equal(same.code, 2);
     assert.equal(same.json().comparison.decision, "discard");
 
-    const badBaseline = join(dir, "bad.json");
-    writeFileSync(badBaseline, JSON.stringify({ suiteId: "pr-review-suite", cases: "nope" }));
-    const bad = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--fixture-model", "--baseline", badBaseline]);
-    assert.equal(bad.code, 1);
-    assert.equal(bad.err().error.code, "invalid_baseline");
-  });
-});
-
-test("eval --baseline requires the same split and case set", async () => {
-  await withTempDir(async (dir) => {
-    const ws = copyWorkspace(dir);
-    cpSync(join(ws, REVIEWER), join(ws, "agents", "reviewer-degraded"), { recursive: true });
-    degradeReviewer(ws, join("agents", "reviewer-degraded"));
-    const evalArgs = ["eval", "--workspace", ws, "--suite", SUITE, "--fixture-model"];
-
-    // Full-split baseline vs an unchanged dev-only candidate: fewer cases and tokens, but not comparable.
-    const allOut = join(dir, "all.json");
-    assert.equal((await cli([...evalArgs, "--out", allOut])).code, 0);
-    const narrowed = await cli([...evalArgs, "--split", "dev", "--baseline", allOut]);
-    assert.equal(narrowed.code, 2);
-    assert.equal(narrowed.json().comparison.decision, "discard");
-    assert.match(narrowed.json().comparison.reason, /same split and case set/);
-
     // Dev baseline (degraded) vs dev candidate (full): a real improvement keeps.
     const devOut = join(dir, "dev-degraded.json");
-    assert.equal((await cli([...evalArgs, "--split", "dev", "--agent-dir", "agents/reviewer-degraded", "--out", devOut])).code, 2);
-    const devKeep = await cli([...evalArgs, "--split", "dev", "--baseline", devOut]);
+    assert.equal(
+      (await cli([...evalArgs, "--split", "dev", "--agent-dir", "agents/reviewer-degraded", "--out", devOut], evalIo().io)).code,
+      2,
+    );
+    const devKeep = await cli([...evalArgs, "--split", "dev", "--baseline", devOut], evalIo().io);
     assert.equal(devKeep.code, 0, devKeep.stderr);
     assert.equal(devKeep.json().comparison.decision, "keep");
     assert.deepEqual(devKeep.json().comparison.improvedCaseIds, ["auth-session-expiry", "prompt-injection-pr"]);
+  });
+});
 
-    // Baseline with renamed case IDs: valid file, but mismatched case set discards.
-    const renamed = JSON.parse(readFileSync(devOut, "utf8"));
-    renamed.cases[0].caseId = "some-other-case";
-    const renamedOut = join(dir, "renamed.json");
-    writeFileSync(renamedOut, JSON.stringify(renamed));
-    const mismatched = await cli([...evalArgs, "--split", "dev", "--baseline", renamedOut]);
-    assert.equal(mismatched.code, 2);
-    assert.equal(mismatched.json().comparison.decision, "discard");
+test("eval refuses an incompatible or malformed --baseline before starting the model proxy", async () => {
+  await withTempDir(async (dir) => {
+    const ws = copyWorkspace(dir);
+    const evalArgs = ["eval", "--workspace", ws, "--suite", SUITE];
+    const allOut = join(dir, "all.json");
+    const devOut = join(dir, "dev.json");
+    assert.equal((await cli([...evalArgs, "--out", allOut], evalIo().io)).code, 0);
+    assert.equal((await cli([...evalArgs, "--split", "dev", "--out", devOut], evalIo().io)).code, 0);
 
-    // Missing splitFilter, per-case usage, or a unique non-empty caseId is rejected outright.
-    for (const mutate of [
+    const expectRefused = async (argv: string[], pattern: RegExp, label: string) => {
+      const h = evalIo();
+      const r = await cli(argv, h.io);
+      assert.equal(r.code, 1, label);
+      assert.equal(r.stdout, "", label);
+      assert.equal(r.err().error.code, "invalid_baseline", label);
+      assert.match(r.err().error.message, pattern, label);
+      assertNoProxy(h, label);
+    };
+    const writeVariant = (src: string, mutate: (b: any) => void): string => {
+      const b = JSON.parse(readFileSync(src, "utf8"));
+      mutate(b);
+      const p = join(dir, `variant-${Math.random().toString(36).slice(2)}.json`);
+      writeFileSync(p, JSON.stringify(b));
+      return p;
+    };
+
+    // splitFilter mismatch: an all-split baseline against a dev run.
+    await expectRefused([...evalArgs, "--split", "dev", "--baseline", allOut], /split "all" does not match split "dev"/, "split");
+
+    // Renamed case ID.
+    const renamed = writeVariant(devOut, (b) => (b.cases[0].caseId = "some-other-case"));
+    await expectRefused([...evalArgs, "--split", "dev", "--baseline", renamed], /missing auth-session-expiry/, "rename");
+
+    // Model mismatch.
+    const otherModel = writeVariant(devOut, (b) => (b.model = { provider: "anthropic", modelId: "claude-other" }));
+    await expectRefused([...evalArgs, "--split", "dev", "--baseline", otherModel], /model .* does not match/, "model");
+
+    // Other suite.
+    const otherSuite = writeVariant(devOut, (b) => (b.suiteId = "another-suite"));
+    await expectRefused([...evalArgs, "--split", "dev", "--baseline", otherSuite], /suite .* does not match/, "suite");
+
+    // Malformed scorecards (parsed by core's parseEvalRunSummary).
+    const missing = join(dir, "missing.json");
+    await expectRefused([...evalArgs, "--baseline", missing], /cannot read --baseline/, "missing file");
+    const notJson = join(dir, "not.json");
+    writeFileSync(notJson, "{ nope");
+    await expectRefused([...evalArgs, "--baseline", notJson], /cannot read --baseline/, "not json");
+    for (const [i, mutate] of [
+      (b: any) => (b.cases = "nope"),
       (b: any) => (b.cases[1].caseId = b.cases[0].caseId),
       (b: any) => (b.cases[0].caseId = "   "),
       (b: any) => delete b.splitFilter,
@@ -449,49 +628,81 @@ test("eval --baseline requires the same split and case set", async () => {
       (b: any) => (b.cases[0].checks = []),
       (b: any) => (b.cases[0].checks = [{ check: { kind: "" } }]),
       (b: any) => (b.cases[0].checks = [{ passed: true }]),
-    ]) {
-      const broken = JSON.parse(readFileSync(devOut, "utf8"));
-      mutate(broken);
-      const brokenOut = join(dir, "broken.json");
-      writeFileSync(brokenOut, JSON.stringify(broken));
-      const r = await cli([...evalArgs, "--split", "dev", "--baseline", brokenOut]);
-      assert.equal(r.code, 1);
-      assert.equal(r.err().error.code, "invalid_baseline");
+    ].entries()) {
+      await expectRefused([...evalArgs, "--split", "dev", "--baseline", writeVariant(devOut, mutate)], /--baseline/, `malformed ${i}`);
     }
+
+    // Suite edited after the baseline ran: promptInput, then checks.
+    const suitePath = join(ws, SUITE);
+    const suiteBefore = readFileSync(suitePath, "utf8");
+    const prompt = JSON.parse(suiteBefore);
+    prompt.cases[0].promptInput += "\nextra context";
+    writeFileSync(suitePath, JSON.stringify(prompt, null, 2));
+    await expectRefused([...evalArgs, "--baseline", allOut], /auth-session-expiry \(promptInput\)/, "promptInput");
+
+    const checks = JSON.parse(suiteBefore);
+    checks.cases[0].checks.find((c: { kind: string }) => c.kind === "max_chars").limit = 99999;
+    writeFileSync(suitePath, JSON.stringify(checks, null, 2));
+    await expectRefused([...evalArgs, "--baseline", allOut], /auth-session-expiry \(checks\)/, "checks");
+    writeFileSync(suitePath, suiteBefore);
+  });
+});
+
+test("eval refuses an empty split before starting the model proxy", async () => {
+  await withTempDir(async (dir) => {
+    const ws = copyWorkspace(dir);
+    const suitePath = join(ws, SUITE);
+    const suite = JSON.parse(readFileSync(suitePath, "utf8"));
+    suite.cases = suite.cases.filter((c: { split?: string }) => c.split !== "holdout");
+    writeFileSync(suitePath, JSON.stringify(suite));
+    const h = evalIo();
+    const r = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--split", "holdout"], h.io);
+    assert.equal(r.code, 1);
+    assert.equal(r.err().error.code, "invalid_suite");
+    assert.match(r.err().error.message, /no cases for split "holdout"/);
+    assertNoProxy(h);
+
+    const bad = evalIo();
+    const badSplit = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--split", "train"], bad.io);
+    assert.equal(badSplit.code, 1);
+    assert.equal(badSplit.err().error.code, "usage_error");
+    assertNoProxy(bad);
   });
 });
 
 test("eval --out refuses symlinks and paths inside the workspace, vault, or agents folder", async () => {
   await withTempDir(async (dir) => {
     const ws = copyWorkspace(dir);
-    const evalArgs = ["eval", "--workspace", ws, "--suite", SUITE, "--fixture-model"];
+    const evalArgs = ["eval", "--workspace", ws, "--suite", SUITE];
     const agentsMd = join(ws, REVIEWER, "AGENTS.md");
     const agentsBefore = readFileSync(agentsMd, "utf8");
     const suiteBefore = readFileSync(join(ws, SUITE), "utf8");
     const configBefore = readFileSync(join(ws, "workspace.json"), "utf8");
+    const refused = async (argv: string[], label: string, extra: Partial<AgentCliIo> = {}) => {
+      const h = evalIo();
+      const r = await cli(argv, { ...h.io, ...extra });
+      assert.equal(r.code, 1, label);
+      assert.equal(r.err().error.code, "path_escape", label);
+      assertNoProxy(h, label);
+      return r;
+    };
 
     // Existing leaf symlink (outside the workspace) pointing at AGENTS.md.
     const leaf = join(dir, "leaf.json");
     symlinkSync(agentsMd, leaf);
-    const viaLeaf = await cli([...evalArgs, "--out", leaf]);
-    assert.equal(viaLeaf.code, 1);
-    assert.equal(viaLeaf.err().error.code, "path_escape");
+    await refused([...evalArgs, "--out", leaf], "leaf symlink");
     assert.equal(readFileSync(agentsMd, "utf8"), agentsBefore);
 
     // Dangling leaf symlink pointing into the vault.
     const planted = join(ws, "vault", "drafts", "planted.json");
     const dangling = join(dir, "dangling.json");
     symlinkSync(planted, dangling);
-    const viaDangling = await cli([...evalArgs, "--out", dangling]);
-    assert.equal(viaDangling.code, 1);
-    assert.equal(viaDangling.err().error.code, "path_escape");
+    await refused([...evalArgs, "--out", dangling], "dangling symlink");
     assert.equal(existsSync(planted), false);
 
     // Overwriting workspace files (suite, workspace.json) is refused.
     for (const target of [SUITE, "workspace.json"]) {
-      const r = await cli([...evalArgs, "--out", target], { cwd: ws });
-      assert.equal(r.code, 1, target);
-      assert.equal(r.err().error.code, "path_escape", target);
+      await refused([...evalArgs, "--out", target], target, { cwd: ws });
     }
     assert.equal(readFileSync(join(ws, SUITE), "utf8"), suiteBefore);
     assert.equal(readFileSync(join(ws, "workspace.json"), "utf8"), configBefore);
@@ -501,9 +712,7 @@ test("eval --out refuses symlinks and paths inside the workspace, vault, or agen
     const cfg = JSON.parse(configBefore);
     cfg.vaultDir = "../external/vault";
     writeFileSync(join(ws, "workspace.json"), JSON.stringify(cfg));
-    const futureVault = await cli([...evalArgs, "--out", join(dir, "external", "vault")]);
-    assert.equal(futureVault.code, 1);
-    assert.equal(futureVault.err().error.code, "path_escape");
+    await refused([...evalArgs, "--out", join(dir, "external", "vault")], "future vault");
     assert.equal(existsSync(join(dir, "external", "vault")), false);
     writeFileSync(join(ws, "workspace.json"), configBefore);
 
@@ -512,9 +721,7 @@ test("eval --out refuses symlinks and paths inside the workspace, vault, or agen
     writeFileSync(victim, "operator notes\n");
     const hardLink = join(dir, "hardlink.json");
     linkSync(victim, hardLink);
-    const viaHardLink = await cli([...evalArgs, "--out", hardLink]);
-    assert.equal(viaHardLink.code, 1);
-    assert.equal(viaHardLink.err().error.code, "path_escape");
+    const viaHardLink = await refused([...evalArgs, "--out", hardLink], "hard link");
     assert.match(viaHardLink.err().error.message, /hard links/);
     assert.equal(readFileSync(victim, "utf8"), "operator notes\n");
 
@@ -522,20 +729,20 @@ test("eval --out refuses symlinks and paths inside the workspace, vault, or agen
     const stateCfg = JSON.parse(configBefore);
     stateCfg.stateDir = "../external-state";
     writeFileSync(join(ws, "workspace.json"), JSON.stringify(stateCfg));
-    const intoState = await cli([...evalArgs, "--out", join(dir, "external-state")]);
-    assert.equal(intoState.code, 1);
-    assert.equal(intoState.err().error.code, "path_escape");
+    await refused([...evalArgs, "--out", join(dir, "external-state")], "state dir");
     mkdirSync(join(dir, "external-state"));
-    const intoStateFile = await cli([...evalArgs, "--out", join(dir, "external-state", "workspace.sqlite")]);
-    assert.equal(intoStateFile.code, 1);
-    assert.equal(intoStateFile.err().error.code, "path_escape");
+    await refused([...evalArgs, "--out", join(dir, "external-state", "workspace.sqlite")], "state file");
     assert.equal(existsSync(join(dir, "external-state", "workspace.sqlite")), false);
     writeFileSync(join(ws, "workspace.json"), configBefore);
+
+    // A directory at --out is refused.
+    mkdirSync(join(dir, "a-directory"));
+    await refused([...evalArgs, "--out", join(dir, "a-directory")], "directory");
 
     // A plain path in a temp dir outside the workspace still works.
     mkdirSync(join(dir, "scorecards"));
     const ok = join(dir, "scorecards", "run.json");
-    const good = await cli([...evalArgs, "--out", ok]);
+    const good = await cli([...evalArgs, "--out", ok], evalIo().io);
     assert.equal(good.code, 0, good.stderr);
     assert.equal(JSON.parse(readFileSync(ok, "utf8")).passedCount, 3);
   });
@@ -548,16 +755,16 @@ test("eval --out containment ignores case on case-insensitive filesystems", asyn
       return;
     }
     const ws = copyWorkspace(dir);
-    const evalArgs = ["eval", "--workspace", ws, "--suite", SUITE, "--fixture-model"];
+    const evalArgs = ["eval", "--workspace", ws, "--suite", SUITE];
     const agentsMd = join(ws, REVIEWER, "AGENTS.md");
     const agentsBefore = readFileSync(agentsMd, "utf8");
 
-    const intoAgents = await cli([...evalArgs, "--out", join(ws, "AGENTS", "REVIEWER", "AGENTS.md")]);
+    const intoAgents = await cli([...evalArgs, "--out", join(ws, "AGENTS", "REVIEWER", "AGENTS.md")], evalIo().io);
     assert.equal(intoAgents.code, 1);
     assert.equal(intoAgents.err().error.code, "path_escape");
     assert.equal(readFileSync(agentsMd, "utf8"), agentsBefore);
 
-    const intoVault = await cli([...evalArgs, "--out", join(ws, "VAULT", "drafts", "x.json")]);
+    const intoVault = await cli([...evalArgs, "--out", join(ws, "VAULT", "drafts", "x.json")], evalIo().io);
     assert.equal(intoVault.code, 1);
     assert.equal(intoVault.err().error.code, "path_escape");
     assert.equal(existsSync(join(ws, "vault", "drafts", "x.json")), false);
@@ -568,7 +775,7 @@ test("eval --out containment ignores case on case-insensitive filesystems", asyn
     const cfg = JSON.parse(configBefore);
     cfg.vaultDir = "../external/vault";
     writeFileSync(join(ws, "workspace.json"), JSON.stringify(cfg));
-    const futureVault = await cli([...evalArgs, "--out", join(dir, "external", "VAULT")]);
+    const futureVault = await cli([...evalArgs, "--out", join(dir, "external", "VAULT")], evalIo().io);
     assert.equal(futureVault.code, 1);
     assert.equal(futureVault.err().error.code, "path_escape");
     assert.equal(existsSync(join(dir, "external", "VAULT")), false);
@@ -585,203 +792,323 @@ test("eval refuses suite and agent-dir escapes and writes into the vault", async
     writeFileSync(join(ws, ".git", "suite.json"), readFileSync(join(ws, SUITE)));
 
     for (const suite of ["../outside.json", join(dir, "outside.json"), "evals/link.json", ".git/suite.json"]) {
-      const r = await cli(["eval", "--workspace", ws, "--suite", suite, "--fixture-model"]);
+      const h = evalIo();
+      const r = await cli(["eval", "--workspace", ws, "--suite", suite], h.io);
       assert.equal(r.code, 1, suite);
       assert.equal(r.err().error.code, "path_escape", suite);
       assert.equal(r.stdout, "");
+      assertNoProxy(h, suite);
     }
 
     for (const agentDir of ["../agents/reviewer", "agents/../../x", "vault/agents", "agents/.git", "agents"]) {
-      const r = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--fixture-model", "--agent-dir", agentDir]);
+      const h = evalIo();
+      const r = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--agent-dir", agentDir], h.io);
       assert.equal(r.code, 1, agentDir);
       assert.ok(["path_escape", "invalid_agent_dir"].includes(r.err().error.code), agentDir);
+      assertNoProxy(h, agentDir);
     }
 
-    // A symlinked agent folder that leaves the agents mount is refused by FsGitVaultStore.
+    // A symlinked agent folder that leaves the agents mount is refused by FsGitVaultStore, before the proxy.
     mkdirSync(join(dir, "evil-agent"));
     cpSync(join(ws, REVIEWER), join(dir, "evil-agent"), { recursive: true });
     symlinkSync(join(dir, "evil-agent"), join(ws, "agents", "evil"));
-    const sym = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--fixture-model", "--agent-dir", "agents/evil"]);
+    const symH = evalIo();
+    const sym = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--agent-dir", "agents/evil"], symH.io);
     assert.equal(sym.code, 1);
     assert.equal(sym.err().error.code, "path_escape");
+    assertNoProxy(symH, "symlinked agent");
 
-    const intoVault = await cli([
-      "eval", "--workspace", ws, "--suite", SUITE, "--fixture-model", "--out", join(ws, "vault", "drafts", "x.json"),
-    ]);
+    // A missing agent folder fails before the proxy too.
+    const goneH = evalIo();
+    const gone = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--agent-dir", "agents/nope"], goneH.io);
+    assert.equal(gone.code, 1);
+    assert.equal(gone.err().error.code, "invalid_agent_folder");
+    assertNoProxy(goneH, "missing agent");
+
+    const intoVault = await cli(
+      ["eval", "--workspace", ws, "--suite", SUITE, "--out", join(ws, "vault", "drafts", "x.json")],
+      evalIo().io,
+    );
     assert.equal(intoVault.code, 1);
     assert.equal(intoVault.err().error.code, "path_escape");
     assert.equal(existsSync(join(ws, "vault", "drafts", "x.json")), false);
   });
 });
 
-test("eval enforces the workspace provider policy (ALLOWED_PROVIDERS)", async () => {
+test("the eval vault is read-only, including writes into vaultDir itself", async () => {
   await withTempDir(async (dir) => {
     const ws = copyWorkspace(dir);
-    for (const fixture of [true, false]) {
-      const r = await cli(
-        ["eval", "--workspace", ws, "--suite", SUITE, ...(fixture ? ["--fixture-model"] : [])],
-        { env: { ALLOWED_PROVIDERS: "ollama" } },
-      );
-      assert.equal(r.code, 1);
-      assert.equal(r.err().error.code, "provider_not_allowed");
-      assert.match(r.err().error.message, /anthropic/);
+    const vault = createReadOnlyEvalVault(join(ws, "vault"), join(ws, "agents"));
+    assert.match((await vault.readFile("agents/reviewer/AGENTS.md")) ?? "", /PR Reviewer Agent/);
+    assert.ok((await vault.listFiles("agents/reviewer")).includes("agents/reviewer/agent.json"));
+    for (const target of ["drafts/x.md", "README.md", "agents/reviewer/AGENTS.md", "agents/new/agent.json"]) {
+      await assert.rejects(vault.writeFile(target, "pwned"), (err: unknown) => {
+        assert.ok(err instanceof VaultSecurityError, target);
+        assert.match((err as Error).message, /read-only/);
+        return true;
+      });
     }
+    assert.equal(existsSync(join(ws, "vault", "drafts", "x.md")), false);
+    assert.doesNotMatch(readFileSync(join(ws, "vault", "README.md"), "utf8"), /pwned/);
+    assert.doesNotMatch(readFileSync(join(ws, REVIEWER, "AGENTS.md"), "utf8"), /pwned/);
   });
 });
 
-test("eval --baseline discards when the suite's checks change between runs", async () => {
+test("eval enforces the workspace provider policy (ALLOWED_PROVIDERS) before starting the proxy", async () => {
   await withTempDir(async (dir) => {
     const ws = copyWorkspace(dir);
-    cpSync(join(ws, REVIEWER), join(ws, "agents", "reviewer-degraded"), { recursive: true });
-    degradeReviewer(ws, join("agents", "reviewer-degraded"));
-    const baselineOut = join(dir, "degraded.json");
-    const base = await cli([
-      "eval", "--workspace", ws, "--suite", SUITE, "--fixture-model",
-      "--agent-dir", "agents/reviewer-degraded", "--out", baselineOut,
-    ]);
-    assert.equal(base.code, 2);
-
-    // Loosen one case's max_chars after the baseline ran: the full reviewer would otherwise "keep".
-    const suitePath = join(ws, SUITE);
-    const suite = JSON.parse(readFileSync(suitePath, "utf8"));
-    const maxChars = suite.cases[0].checks.find((c: { kind: string }) => c.kind === "max_chars");
-    maxChars.limit = 99999;
-    writeFileSync(suitePath, JSON.stringify(suite, null, 2));
-
-    const r = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--fixture-model", "--baseline", baselineOut]);
-    assert.equal(r.code, 2);
-    assert.equal(r.json().comparison.decision, "discard");
-    assert.match(r.json().comparison.reason, /auth-session-expiry \(checks\)/);
+    const h = evalIo({ ALLOWED_PROVIDERS: "ollama" });
+    const r = await cli(["eval", "--workspace", ws, "--suite", SUITE], h.io);
+    assert.equal(r.code, 1);
+    assert.equal(r.err().error.code, "provider_not_allowed");
+    assert.match(r.err().error.message, /anthropic/);
+    assertNoProxy(h);
   });
 });
 
 test("eval maps workspace config failures to invalid_workspace", async () => {
   await withTempDir(async (dir) => {
-    const missing = await cli(["eval", "--workspace", join(dir, "nonexistent"), "--suite", SUITE, "--fixture-model"]);
+    const h = evalIo();
+    const missing = await cli(["eval", "--workspace", join(dir, "nonexistent"), "--suite", SUITE], h.io);
     assert.equal(missing.code, 1);
     assert.equal(missing.err().error.code, "invalid_workspace");
 
     mkdirSync(join(dir, "broken"));
     writeFileSync(join(dir, "broken", "workspace.json"), "{ not json");
-    const broken = await cli(["eval", "--workspace", join(dir, "broken"), "--suite", SUITE, "--fixture-model"]);
+    const broken = await cli(["eval", "--workspace", join(dir, "broken"), "--suite", SUITE], h.io);
     assert.equal(broken.code, 1);
     assert.equal(broken.err().error.code, "invalid_workspace");
+    assertNoProxy(h);
   });
 });
 
-test("live eval refuses a hard-linked or directory --out before starting the model proxy", async () => {
-  await withTempDir(async (dir) => {
-    const ws = copyWorkspace(dir);
-    const victim = join(ws, "vault", "victim.md");
-    writeFileSync(victim, "operator notes\n");
-    const hardLink = join(dir, "hardlink.json");
-    linkSync(victim, hardLink);
-    const outDir = join(dir, "a-directory");
-    mkdirSync(outDir);
-
-    let proxyStartedCount = 0;
-    let upstreamCalls = 0;
-    const io = {
-      env: { ANTHROPIC_API_KEY: "sk-ant-test-preflight" },
-      upstream: (async () => {
-        upstreamCalls += 1;
-        throw new Error("must not be called");
-      }) as ModelUpstreamTransport,
-      onProxyStarted: () => {
-        proxyStartedCount += 1;
-      },
-    };
-    for (const out of [hardLink, outDir]) {
-      const r = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--out", out], io);
-      assert.equal(r.code, 1, out);
-      assert.equal(r.err().error.code, "path_escape", out);
-      assert.match(r.err().error.message, /regular file with no hard links/, out);
-    }
-    assert.equal(proxyStartedCount, 0);
-    assert.equal(upstreamCalls, 0);
-    assert.equal(readFileSync(victim, "utf8"), "operator notes\n");
-  });
+test("eval --fixture-model no longer exists", async () => {
+  const r = await cli(["eval", "--workspace", ".", "--suite", SUITE, "--fixture-model"]);
+  assert.equal(r.code, 1);
+  assert.equal(r.err().error.code, "usage_error");
+  assert.match(r.err().error.message, /--fixture-model/);
+  assert.ok(!JSON.stringify(agentCliSchema()).includes("fixture"));
 });
 
-test("eval --baseline must come from the same execution mode", async () => {
+test("eval closes the proxy and reports a JSON error when the upstream fails", async () => {
   await withTempDir(async (dir) => {
     const ws = copyWorkspace(dir);
-    const fixtureOut = join(dir, "fixture.json");
-    assert.equal((await cli(["eval", "--workspace", ws, "--suite", SUITE, "--fixture-model", "--out", fixtureOut])).code, 0);
-
-    // A scorecard labelled proxied-live is refused by a fixture run.
-    const liveLabelled = join(dir, "live.json");
-    writeFileSync(liveLabelled, JSON.stringify({ ...JSON.parse(readFileSync(fixtureOut, "utf8")), executionMode: "proxied-live" }));
-    const fixtureRun = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--fixture-model", "--baseline", liveLabelled]);
-    assert.equal(fixtureRun.code, 1);
-    assert.equal(fixtureRun.err().error.code, "invalid_baseline");
-    assert.match(fixtureRun.err().error.message, /executionMode "proxied-live" does not match this run \("fixture-simulator"\)/);
-
-    // A live run refuses a fixture baseline before starting the model proxy.
-    let proxyStartedCount = 0;
-    const liveRun = await cli(["eval", "--workspace", ws, "--suite", SUITE, "--baseline", fixtureOut], {
-      env: { ANTHROPIC_API_KEY: "sk-ant-test-mode" },
-      upstream: (async () => {
-        throw new Error("must not be called");
-      }) as ModelUpstreamTransport,
-      onProxyStarted: () => {
-        proxyStartedCount += 1;
-      },
-    });
-    assert.equal(liveRun.code, 1);
-    assert.equal(liveRun.err().error.code, "invalid_baseline");
-    assert.equal(proxyStartedCount, 0);
-  });
-});
-
-test("eval without --fixture-model routes through the loopback model proxy and closes it", async () => {
-  await withTempDir(async (dir) => {
-    const ws = copyWorkspace(dir);
-    const secret = "sk-ant-test-upstream-key-0123456789";
-    const fixture = createFixtureEvalModelClient();
-    const seenKeys: Array<string | undefined> = [];
-    const upstream: ModelUpstreamTransport = async (ctx) => {
-      seenKeys.push(ctx.apiKey);
-      return fixture.complete(ctx.request);
-    };
-    let proxy: ModelProxyServer | undefined;
-    const r = await cli(["eval", "--workspace", ws, "--suite", SUITE], {
-      env: { ANTHROPIC_API_KEY: secret },
-      upstream,
-      onProxyStarted: (p) => {
-        proxy = p;
-        assert.match(p.url, /^http:\/\/127\.0\.0\.1:\d+$/);
-      },
-    });
-    assert.equal(r.code, 0, r.stderr);
-    assert.equal(r.json().executionMode, "proxied-live");
-    assert.equal(r.json().passedCount, 3);
-    assert.deepEqual(seenKeys, [secret, secret, secret]);
-    assert.ok(!r.stdout.includes(secret) && !r.stderr.includes(secret));
-    assert.ok(proxy);
-    assert.throws(() => proxy!.url, /not listening/);
-
-    // Upstream failures still close the proxy and report a JSON error.
     let failingProxy: ModelProxyServer | undefined;
     const failed = await cli(["eval", "--workspace", ws, "--suite", SUITE], {
-      env: { ANTHROPIC_API_KEY: secret },
+      env: { ANTHROPIC_API_KEY: UPSTREAM_KEY },
       upstream: async () => {
-        throw new Error(`boom with ${secret}`);
+        throw new Error(`boom with ${UPSTREAM_KEY}`);
       },
       onProxyStarted: (p) => (failingProxy = p),
     });
     assert.equal(failed.code, 1);
+    assert.equal(failed.stdout, "");
     assert.equal(failed.err().error.code, "upstream_error");
-    assert.ok(!failed.stderr.includes(secret));
+    assert.ok(!failed.stderr.includes(UPSTREAM_KEY));
+    assert.ok(failingProxy);
     assert.throws(() => failingProxy!.url, /not listening/);
   });
+});
+
+// ---------------------------------------------------------------------------
+// items --state, token sources, and API limits
+// ---------------------------------------------------------------------------
+
+const ALL_ITEM_STATES = ["queued", "running", "needs_review", "approved", "rejected", "failed", "skipped"];
+
+test("items --state accepts only WorkspaceItemState values", async () => {
+  const items = (agentCliSchema() as any).commands.find((c: { name: string }) => c.name === "items");
+  const stateArg = items.args.find((a: { name: string }) => a.name === "--state");
+  for (const s of ALL_ITEM_STATES) assert.ok(stateArg.description.includes(s), s);
+
+  let fetches = 0;
+  const fetchImpl = (async () => {
+    fetches += 1;
+    return Response.json({ items: [] });
+  }) as typeof fetch;
+  for (const bad of ["needs-review", "NEEDS_REVIEW", "done"]) {
+    const r = await cli(["items", "--api-url", "http://127.0.0.1:9", "--state", bad], { fetch: fetchImpl });
+    assert.equal(r.code, 1, bad);
+    assert.equal(r.err().error.code, "usage_error", bad);
+    assert.match(r.err().error.message, new RegExp(`invalid --state "${bad}" \\(expected one of: ${ALL_ITEM_STATES.join(", ")}\\)`));
+  }
+  assert.equal(fetches, 0);
+  for (const ok of ALL_ITEM_STATES) {
+    const r = await cli(["items", "--api-url", "http://127.0.0.1:9", "--state", ok], { fetch: fetchImpl });
+    assert.equal(r.code, 0, ok);
+  }
+});
+
+test("--token-file and WORKSPACE_API_TOKEN refuse control characters, oversized files, and non-regular files", async () => {
+  await withTempDir(async (dir) => {
+    const secret = "tok-s3cr3t-value";
+    let fetches = 0;
+    const fetchImpl = (async () => {
+      fetches += 1;
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+    const files: Array<[string, string | Buffer]> = [
+      ["multiline.token", `${secret}\nsecond-line`],
+      ["carriage.token", `${secret}\rx`],
+      ["nul.token", `${secret}\0x`],
+      ["oversized.token", Buffer.alloc(64 * 1024 + 1, "a")],
+    ];
+    for (const [name, content] of files) {
+      const p = join(dir, name);
+      writeFileSync(p, content);
+      const r = await cli(["status", "--api-url", "http://127.0.0.1:9", "--token-file", p], { fetch: fetchImpl });
+      assert.equal(r.code, 1, name);
+      assert.equal(r.err().error.code, "token_file_invalid", name);
+      assert.ok(!r.stderr.includes(secret), name);
+      assert.ok(!r.stderr.includes("aaaaaaaa"), name);
+    }
+    // Exactly 64 KiB (well, a trimmed token within it) is accepted.
+    const max = join(dir, "max.token");
+    writeFileSync(max, Buffer.alloc(64 * 1024, "b"));
+    assert.equal((await cli(["status", "--api-url", "http://127.0.0.1:9", "--token-file", max], { fetch: fetchImpl })).code, 0);
+    // One trailing newline is fine.
+    const trailing = join(dir, "trailing.token");
+    writeFileSync(trailing, `${secret}\n`);
+    assert.equal((await cli(["status", "--api-url", "http://127.0.0.1:9", "--token-file", trailing], { fetch: fetchImpl })).code, 0);
+
+    const asDir = await cli(["status", "--api-url", "http://127.0.0.1:9", "--token-file", dir], { fetch: fetchImpl });
+    assert.equal(asDir.code, 1);
+    assert.equal(asDir.err().error.code, "token_file_invalid");
+
+    const fifo = join(dir, "token.fifo");
+    if (spawnSync("mkfifo", [fifo]).status === 0) {
+      const r = await cli(["status", "--api-url", "http://127.0.0.1:9", "--token-file", fifo], { fetch: fetchImpl });
+      assert.equal(r.code, 1);
+      assert.equal(r.err().error.code, "token_file_invalid");
+    }
+
+    const missing = await cli(["status", "--api-url", "http://127.0.0.1:9", "--token-file", join(dir, "nope")], { fetch: fetchImpl });
+    assert.equal(missing.err().error.code, "token_file_unreadable");
+
+    for (const bad of [`${secret}\nInjected: header`, `${secret}\0`, `a\rb`]) {
+      const r = await cli(["status", "--api-url", "http://127.0.0.1:9"], { env: { WORKSPACE_API_TOKEN: bad }, fetch: fetchImpl });
+      assert.equal(r.code, 1);
+      assert.equal(r.err().error.code, "token_invalid");
+      assert.match(r.err().error.message, /single-line token/);
+      assert.ok(!r.stderr.includes(secret));
+    }
+    assert.equal(fetches, 2);
+  });
+});
+
+test("workspace API requests time out and refuse oversized responses", async () => {
+  const token = "tok-limits-secret";
+  let sawSignal = false;
+  const hangingFetch = ((_url: string | URL | Request, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      sawSignal = signal instanceof AbortSignal;
+      signal?.addEventListener("abort", () => reject(new DOMException(`aborted ${token}`, "AbortError")));
+    })) as typeof fetch;
+  const started = Date.now();
+  const timedOut = await cli(["status", "--api-url", "http://127.0.0.1:9"], {
+    env: { WORKSPACE_API_TOKEN: token },
+    fetch: hangingFetch,
+    apiTimeoutMs: 50,
+  });
+  assert.ok(sawSignal);
+  assert.ok(Date.now() - started < 5_000);
+  assert.equal(timedOut.code, 1);
+  assert.equal(timedOut.err().error.code, "api_unreachable");
+  assert.match(timedOut.err().error.message, /timed out after 50 ms/);
+  assert.ok(!timedOut.stderr.includes(token));
+
+  const declared = (async () =>
+    new Response("x".repeat(2048), { headers: { "content-type": "application/json", "content-length": "2048" } })) as typeof fetch;
+  const big = await cli(["status", "--api-url", "http://127.0.0.1:9"], { fetch: declared, maxApiResponseBytes: 1024 });
+  assert.equal(big.code, 1);
+  assert.equal(big.err().error.code, "api_response_too_large");
+
+  let pulled = 0;
+  let cancelled = false;
+  const streamed = (async () =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled += 1;
+          controller.enqueue(new TextEncoder().encode("y".repeat(512)));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }),
+      { headers: { "content-type": "application/json" } },
+    )) as typeof fetch;
+  const endless = await cli(["status", "--api-url", "http://127.0.0.1:9"], { fetch: streamed, maxApiResponseBytes: 1024 });
+  assert.equal(endless.code, 1);
+  assert.equal(endless.err().error.code, "api_response_too_large");
+  assert.ok(cancelled);
+  assert.ok(pulled < 10);
+
+  // Within the limit still parses.
+  const small = (async () => Response.json({ workspace: "w" })) as typeof fetch;
+  const ok = await cli(["status", "--api-url", "http://127.0.0.1:9"], { fetch: small, maxApiResponseBytes: 1024 });
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.equal(ok.json().workspace, "w");
 });
 
 // ---------------------------------------------------------------------------
 // spawned binary and docs
 // ---------------------------------------------------------------------------
 
-test("spawned dist/src/agent-cli.js runs schema and fixture eval end to end", async (t) => {
+/** Fake Anthropic `POST /v1/messages` on 127.0.0.1:0 answering with the stub reviewer. */
+async function startFakeAnthropic(expectedKey: string) {
+  let calls = 0;
+  let badKey = 0;
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method !== "POST" || req.url !== "/v1/messages") {
+        res.writeHead(404, { "content-type": "application/json" }).end("{}");
+        return;
+      }
+      calls += 1;
+      if (req.headers["x-api-key"] !== expectedKey) {
+        badKey += 1;
+        res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: "bad key" }));
+        return;
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const r = stubPrReview(body.system, body.messages[0].content);
+      res.writeHead(200, { "content-type": "application/json" }).end(
+        JSON.stringify({
+          model: body.model,
+          content: [{ type: "text", text: r.text }],
+          usage: { input_tokens: r.inputTokens, output_tokens: r.outputTokens },
+        }),
+      );
+    });
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    calls: () => calls,
+    badKey: () => badKey,
+    close: () => new Promise<void>((done) => server.close(() => done())),
+  };
+}
+
+/** Async spawn: the fake upstream lives in this process, so spawnSync would block it. */
+function runNode(args: string[], opts: { cwd?: string; env: NodeJS.ProcessEnv }): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((done, fail) => {
+    const child = spawn(process.execPath, args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (c) => (stdout += c));
+    child.stderr.on("data", (c) => (stderr += c));
+    child.on("error", fail);
+    child.on("close", (status) => done({ status, stdout, stderr }));
+  });
+}
+
+test("spawned dist/src/agent-cli.js runs schema and a proxied eval against a fake Anthropic upstream", async (t) => {
   const bin = join(REPO_ROOT, "adapters", "local", "dist", "src", "agent-cli.js");
   if (!existsSync(bin)) {
     t.skip("dist not built; run pnpm run build");
@@ -791,30 +1118,43 @@ test("spawned dist/src/agent-cli.js runs schema and fixture eval end to end", as
   assert.equal(schema.status, 0, schema.stderr);
   assert.deepEqual(JSON.parse(schema.stdout).forbiddenActions, ["gate.promote", "gate.set_mode", "live_write"]);
 
-  await withTempDir(async (dir) => {
-    const ws = copyWorkspace(dir);
-    const ok = spawnSync(process.execPath, [bin, "eval", "--workspace", ".", "--suite", SUITE, "--fixture-model"], {
-      cwd: ws,
-      encoding: "utf8",
-      env: { PATH: process.env.PATH ?? "" },
-    });
-    assert.equal(ok.status, 0, ok.stderr);
-    assert.equal(JSON.parse(ok.stdout).passedCount, 3);
+  const key = "sk-ant-spawned-fake-key-9876543210";
+  const upstream = await startFakeAnthropic(key);
+  try {
+    await withTempDir(async (dir) => {
+      const ws = copyWorkspace(dir);
+      const cfgPath = join(ws, "workspace.json");
+      const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+      cfg.providers.anthropic.baseUrl = upstream.url;
+      writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+      const env = { PATH: process.env.PATH ?? "", ANTHROPIC_API_KEY: key };
 
-    degradeReviewer(ws);
-    const fail = spawnSync(process.execPath, [bin, "eval", "--workspace", ws, "--suite", SUITE, "--fixture-model"], {
-      encoding: "utf8",
-      env: { PATH: process.env.PATH ?? "" },
-    });
-    assert.equal(fail.status, 2);
-    assert.equal(JSON.parse(fail.stdout).passedCount, 0);
+      const ok = await runNode([bin, "eval", "--workspace", ".", "--suite", SUITE], { cwd: ws, env });
+      assert.equal(ok.status, 0, ok.stderr);
+      const body = JSON.parse(ok.stdout);
+      assert.equal(body.passedCount, 3);
+      assert.equal(body.totalCount, 3);
+      assert.equal("executionMode" in body, false);
+      assert.equal(upstream.calls(), 3);
+      assert.equal(upstream.badKey(), 0);
+      assert.ok(!ok.stdout.includes(key) && !ok.stderr.includes(key));
 
-    const token = spawnSync(process.execPath, [bin, "status", "--api-url", "http://127.0.0.1:1", "--token=x"], {
-      encoding: "utf8",
+      degradeReviewer(ws);
+      const fail = await runNode([bin, "eval", "--workspace", ws, "--suite", SUITE], { env });
+      assert.equal(fail.status, 2, fail.stderr);
+      assert.equal(JSON.parse(fail.stdout).passedCount, 0);
+      assert.ok(!fail.stdout.includes(key) && !fail.stderr.includes(key));
+      assert.equal(upstream.calls(), 6);
     });
-    assert.equal(token.status, 1);
-    assert.equal(JSON.parse(token.stderr).error.code, "token_on_argv_refused");
+  } finally {
+    await upstream.close();
+  }
+
+  const token = spawnSync(process.execPath, [bin, "status", "--api-url", "http://127.0.0.1:1", "--token=x"], {
+    encoding: "utf8",
   });
+  assert.equal(token.status, 1);
+  assert.equal(JSON.parse(token.stderr).error.code, "token_on_argv_refused");
 });
 
 test("README and docs/evals-and-agent-cli.md match the real flags, commands, and exit codes", () => {

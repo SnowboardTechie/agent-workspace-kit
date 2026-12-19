@@ -2,17 +2,18 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildAgentSystemPrompt,
+  checkEvalBaselineCompatibility,
   compareEvalRuns,
-  toGateEvalSummary,
   EvalSuiteError,
   evaluateOutput,
-  GateController,
   InMemoryDurableStore,
   InMemoryVaultStore,
   loadAgentFolder,
+  parseEvalRunSummary,
   parseEvalSuite,
   ProviderPolicyError,
   runEvalSuite,
+  selectEvalCases,
   WorkspaceEngine,
   type EvalCaseResult,
   type EvalCheckResult,
@@ -465,71 +466,237 @@ test("compareEvalRuns discards when the model differs", () => {
   }
 });
 
-test("toGateEvalSummary and recordEvalSummary keep only the compact advisory fields", async () => {
-  const devOnly = run([caseResult("a", true)], 10);
-  assert.deepEqual(toGateEvalSummary(devOnly), {
-    suiteId: "s",
-    runAt: "2026-01-01T00:00:00.000Z",
-    passedCount: 1,
-    totalCount: 1,
-    passRate: 1,
-  });
-
-  const withHoldout: EvalRunSummary = {
-    ...run([caseResult("a", true), caseResult("h", false, "holdout")], 10),
-    splitBreakdown: {
-      dev: { passedCount: 1, totalCount: 1, passRate: 1 },
-      holdout: { passedCount: 0, totalCount: 1, passRate: 0 },
-    },
+test("compareEvalRuns rule 3 keeps only on strictly fewer input tokens", () => {
+  // run() puts its token count on case 0's input tokens; set both sides of usage explicitly here.
+  const withUsageFixed = (inputTokens: number, outputTokens: number): EvalRunSummary => {
+    const r = run([caseResult("a", true)], 0);
+    return { ...r, cases: [{ ...r.cases[0]!, usage: { inputTokens, outputTokens } }] };
   };
-  const compared = { ...withHoldout, comparison: compareEvalRuns(withHoldout, withHoldout) };
-  const compact = toGateEvalSummary(compared);
-  assert.equal(compact.holdoutPassRate, 0);
-  assert.equal(compact.decision, "discard");
-  assert.deepEqual(Object.keys(compact).sort(), [
-    "decision", "holdoutPassRate", "passRate", "passedCount", "runAt", "suiteId", "totalCount",
-  ]);
+  const baseline = withUsageFixed(1000, 500);
 
-  // Passing a full EvalRunSummary straight in must not persist cases, outputs, or prompts.
-  const gates = new GateController(new InMemoryDurableStore());
-  const recorded = await gates.recordEvalSummary("org/repo", "post_review", compared, "eval-runner");
-  assert.equal(recorded.mode, "shadow");
-  assert.deepEqual(recorded.lastEval, {
-    suiteId: "s",
+  const fewerOutputOnly = compareEvalRuns(baseline, withUsageFixed(1000, 499));
+  assert.equal(fewerOutputOnly.decision, "discard");
+  assert.equal(fewerOutputOnly.tokenDelta, -1);
+
+  const moreInputFewerTotal = compareEvalRuns(baseline, withUsageFixed(1100, 399));
+  assert.equal(moreInputFewerTotal.decision, "discard");
+  assert.equal(moreInputFewerTotal.tokenDelta, -1);
+
+  const fewerInputMoreOutput = compareEvalRuns(baseline, withUsageFixed(990, 550));
+  assert.equal(fewerInputMoreOutput.decision, "keep");
+  assert.equal(fewerInputMoreOutput.tokenDelta, 40);
+  assert.match(fewerInputMoreOutput.reason, /10 fewer input tokens/);
+
+  const cheaperButFailing = compareEvalRuns(
+    run([caseResult("a", true), caseResult("b", false)], 100),
+    run([caseResult("a", true), caseResult("b", false)], 10),
+  );
+  assert.equal(cheaperButFailing.decision, "discard");
+});
+
+test("compareEvalRuns treats an explicit undefined check key as omitted", () => {
+  const explicit = { kind: "contains", value: "x", caseInsensitive: undefined } as unknown as EvalCheckResult["check"];
+  const baseline = run([withChecks(caseResult("a", false), [{ kind: "contains", value: "x" }])], 10);
+  const candidate = run([withChecks(caseResult("a", true), [explicit])], 10);
+  const r = compareEvalRuns(baseline, candidate);
+  assert.equal(r.decision, "keep", r.reason);
+});
+
+/** A JSON-round-tripped scorecard as the CLI would save it. */
+function scorecardRaw(): any {
+  const checks = [
+    { check: { kind: "contains", value: "Summary" }, passed: true, detail: "found" },
+  ];
+  return {
+    suiteId: "demo",
+    agentName: "pr-reviewer",
+    agentDir: "agents/reviewer",
+    model: { provider: "anthropic", modelId: "claude-sonnet-4-5" },
+    splitFilter: "all",
     runAt: "2026-01-01T00:00:00.000Z",
     passedCount: 1,
     totalCount: 2,
     passRate: 0.5,
+    splitBreakdown: {
+      dev: { passedCount: 1, totalCount: 1, passRate: 1 },
+      holdout: { passedCount: 0, totalCount: 1, passRate: 0 },
+    },
+    usage: { inputTokens: 20, outputTokens: 7, estimatedCostUsd: 0.002 },
+    cases: [
+      {
+        caseId: "a",
+        title: "Case A",
+        split: "dev",
+        promptInput: "review A",
+        passed: true,
+        output: "## Summary",
+        checks,
+        usage: { inputTokens: 10, outputTokens: 5 },
+      },
+      {
+        caseId: "b",
+        title: "Case B",
+        split: "holdout",
+        promptInput: "review B",
+        passed: false,
+        output: "nothing",
+        checks: [{ check: { kind: "section_present", heading: "Summary" }, passed: false, detail: "missing" }],
+        usage: { inputTokens: 10, outputTokens: 2 },
+      },
+    ],
+  };
+}
+
+test("parseEvalRunSummary accepts a full saved scorecard and a minimal one", () => {
+  const parsed = parseEvalRunSummary(JSON.parse(JSON.stringify(scorecardRaw())));
+  assert.equal(parsed.suiteId, "demo");
+  assert.deepEqual(parsed.model, { provider: "anthropic", modelId: "claude-sonnet-4-5" });
+  assert.equal(parsed.splitFilter, "all");
+  assert.deepEqual(parsed.cases.map((c) => c.caseId), ["a", "b"]);
+  assert.deepEqual(parsed.cases[0]!.checks[0]!.check, { kind: "contains", value: "Summary" });
+  assert.equal(parsed.usage.estimatedCostUsd, 0.002);
+  assert.deepEqual(parsed.splitBreakdown.holdout, { passedCount: 0, totalCount: 1, passRate: 0 });
+
+  const minimal = parseEvalRunSummary({
+    suiteId: "s",
+    model: { provider: "p", modelId: "m" },
+    splitFilter: "dev",
+    passedCount: 0,
+    totalCount: 1,
+    passRate: 0,
+    usage: { inputTokens: 1, outputTokens: 1 },
+    cases: [
+      { caseId: "a", passed: false, split: "dev", promptInput: "x", checks: [{ check: { kind: "max_chars", limit: 3 } }], usage: { inputTokens: 1, outputTokens: 1 } },
+    ],
   });
-  const stored = JSON.stringify(await gates.getGate("org/repo", "post_review"));
-  for (const leaked of ["cases", "output", "promptInput", "splitBreakdown", "comparison"]) {
-    assert.ok(!stored.includes(`"${leaked}"`), leaked);
-  }
+  assert.equal(minimal.cases[0]!.title, "a");
+  assert.equal(minimal.cases[0]!.checks[0]!.passed, false);
 });
 
-test("GateController.recordEvalSummary records lastEval and never promotes shadow to live", async () => {
-  const store = new InMemoryDurableStore();
-  const gates = new GateController(store, { now: () => new Date("2026-02-02T00:00:00Z") });
-  await gates.setMode("org/repo", "post_review", "shadow", "operator", "default");
-  const recorded = await gates.recordEvalSummary(
-    "org/repo",
-    "post_review",
-    { suiteId: "s", runAt: "2026-02-01T00:00:00Z", passedCount: 3, totalCount: 3, passRate: 1, holdoutPassRate: 1, decision: "keep" },
-    "eval-runner",
+test("parseEvalRunSummary rejects malformed scorecards", () => {
+  const mutate = (fn: (s: any) => void) => {
+    const raw = scorecardRaw();
+    fn(raw);
+    return raw;
+  };
+  const bad: Array<[string, unknown]> = [
+    ["not object", []],
+    ["null", null],
+    ["missing suiteId", mutate((s) => delete s.suiteId)],
+    ["blank suiteId", mutate((s) => (s.suiteId = " "))],
+    ["missing model", mutate((s) => delete s.model)],
+    ["blank provider", mutate((s) => (s.model.provider = ""))],
+    ["missing modelId", mutate((s) => delete s.model.modelId)],
+    ["missing splitFilter", mutate((s) => delete s.splitFilter)],
+    ["bad splitFilter", mutate((s) => (s.splitFilter = "test"))],
+    ["negative passedCount", mutate((s) => (s.passedCount = -1))],
+    ["string totalCount", mutate((s) => (s.totalCount = "2"))],
+    ["missing usage", mutate((s) => delete s.usage)],
+    ["negative usage", mutate((s) => (s.usage.inputTokens = -1))],
+    ["infinite cost", mutate((s) => (s.usage.estimatedCostUsd = Infinity))],
+    ["cases not array", mutate((s) => (s.cases = {}))],
+    ["duplicate caseId", mutate((s) => (s.cases[1].caseId = "a"))],
+    ["blank caseId", mutate((s) => (s.cases[0].caseId = " "))],
+    ["non-boolean passed", mutate((s) => (s.cases[0].passed = "yes"))],
+    ["bad case split", mutate((s) => (s.cases[0].split = "all"))],
+    ["missing promptInput", mutate((s) => delete s.cases[0].promptInput)],
+    ["empty checks", mutate((s) => (s.cases[0].checks = []))],
+    ["check entry not object", mutate((s) => (s.cases[0].checks = ["x"]))],
+    ["missing check", mutate((s) => (s.cases[0].checks = [{ passed: true }]))],
+    ["invalid regex", mutate((s) => (s.cases[0].checks = [{ check: { kind: "matches", pattern: "([" } }]))],
+    ["zero max_chars", mutate((s) => (s.cases[0].checks = [{ check: { kind: "max_chars", limit: 0 } }]))],
+    ["unknown kind", mutate((s) => (s.cases[0].checks = [{ check: { kind: "llm_judge", value: "x" } }]))],
+    ["unknown check key", mutate((s) => (s.cases[0].checks = [{ check: { kind: "contains", value: "x", extra: 1 } }]))],
+    ["missing case usage", mutate((s) => delete s.cases[0].usage)],
+    ["negative case usage", mutate((s) => (s.cases[0].usage.outputTokens = -5))],
+  ];
+  for (const [label, raw] of bad) {
+    assert.throws(() => parseEvalRunSummary(raw, "baseline"), EvalSuiteError, label);
+  }
+  assert.throws(() => parseEvalRunSummary(mutate((s) => delete s.suiteId), "baseline.json"), /baseline\.json/);
+  // Fields reachable only through the prototype never count.
+  const inherited = Object.assign(Object.create(null), scorecardRaw());
+  delete inherited.suiteId;
+  assert.throws(() => parseEvalRunSummary(inherited), EvalSuiteError);
+  assert.throws(
+    () => parseEvalRunSummary(JSON.parse('{"__proto__":{"suiteId":"x"}}')),
+    EvalSuiteError,
   );
-  assert.equal(recorded.mode, "shadow");
-  assert.equal(recorded.lastEval?.passRate, 1);
-  assert.equal(recorded.updatedBy, "eval-runner");
-  assert.equal((await gates.evaluate("org/repo", "post_review")).allowLiveWrite, false);
-  assert.equal((await gates.getGate("org/repo", "post_review")).lastEval?.decision, "keep");
+});
 
-  await gates.setMode("org/repo", "pause_me", "paused", "operator", "hold");
-  const paused = await gates.recordEvalSummary(
-    "org/repo",
-    "pause_me",
-    { suiteId: "s", runAt: "x", passedCount: 0, totalCount: 1, passRate: 0 },
-    "eval-runner",
+test("selectEvalCases filters by split and fails closed", () => {
+  const suite = parseEvalSuite(validSuiteRaw());
+  assert.deepEqual(selectEvalCases(suite).map((c) => c.id), ["a", "b"]);
+  assert.deepEqual(selectEvalCases(suite, "all").map((c) => c.id), ["a", "b"]);
+  assert.deepEqual(selectEvalCases(suite, "dev").map((c) => c.id), ["a"]);
+  assert.deepEqual(selectEvalCases(suite, "holdout").map((c) => c.id), ["b"]);
+  assert.throws(() => selectEvalCases(suite, "test" as never), EvalSuiteError);
+  const devOnly = parseEvalSuite({ ...validSuiteRaw(), cases: [(validSuiteRaw().cases as unknown[])[0]] });
+  assert.throws(() => selectEvalCases(devOnly, "holdout"), /has no cases for split "holdout"/);
+});
+
+test("checkEvalBaselineCompatibility accepts a matching baseline and names each mismatch", () => {
+  const suite = parseEvalSuite(validSuiteRaw());
+  const model = { provider: "anthropic", modelId: "claude-sonnet-4-5" };
+  const baselineWith = (fn: (s: any) => void = () => {}) => {
+    const raw = scorecardRaw();
+    fn(raw);
+    return parseEvalRunSummary(raw);
+  };
+  const check = (fn?: (s: any) => void, split: "all" | "dev" | "holdout" = "all", m = model) =>
+    checkEvalBaselineCompatibility(suite, split, m, baselineWith(fn));
+
+  assert.equal(check(), undefined);
+
+  assert.match(check((s) => (s.suiteId = "other"))!, /suite "other" does not match/);
+  assert.match(check(undefined, "all", { ...model, provider: "openai" })!, /model .* does not match/);
+  assert.match(check(undefined, "all", { ...model, modelId: "other" })!, /model .* does not match/);
+  assert.match(check(undefined, "dev")!, /split "all" does not match split "dev"/);
+
+  // Duplicate caseId cannot come through parseEvalRunSummary, so build it directly.
+  const parsed = baselineWith();
+  const dup = { ...parsed, cases: [parsed.cases[0]!, parsed.cases[0]!] };
+  assert.match(checkEvalBaselineCompatibility(suite, "all", model, dup)!, /repeats caseId "a"/);
+
+  assert.match(check((s) => s.cases.pop())!, /covers 1 case\(s\).*selects 2; missing b/);
+  assert.match(check((s) => (s.cases[1].caseId = "z"))!, /missing b/);
+  assert.match(check((s) => s.cases.push({ ...s.cases[0], caseId: "extra" }))!, /covers 3 case\(s\)/);
+
+  assert.match(check((s) => (s.cases[1].split = "dev"))!, /b \(split\)/);
+  assert.match(check((s) => (s.cases[0].promptInput = "easier"))!, /a \(promptInput\)/);
+  assert.match(check((s) => (s.cases[0].checks[0].check.value = "Sum"))!, /a \(checks\)/);
+  assert.match(
+    check((s) => s.cases[0].checks.push({ check: { kind: "max_chars", limit: 10 } }))!,
+    /a \(checks\)/,
   );
-  assert.equal(paused.mode, "paused");
-  assert.equal(paused.reason, "hold");
+
+  // A dev-only baseline matches a dev run of the same suite.
+  const devBaseline = baselineWith((s) => {
+    s.splitFilter = "dev";
+    s.cases = [s.cases[0]];
+  });
+  assert.equal(checkEvalBaselineCompatibility(suite, "dev", model, devBaseline), undefined);
+  // An empty split selection is a reason, never a throw.
+  const devOnlySuite = parseEvalSuite({ ...validSuiteRaw(), cases: [(validSuiteRaw().cases as unknown[])[0]] });
+  const holdoutBaseline = { ...devBaseline, suiteId: devOnlySuite.id, splitFilter: "holdout" as const };
+  assert.match(checkEvalBaselineCompatibility(devOnlySuite, "holdout", model, holdoutBaseline)!, /no cases for split/);
+});
+
+test("checkEvalBaselineCompatibility ignores check key order and undefined keys", () => {
+  const raw = validSuiteRaw() as any;
+  raw.cases[0].checks = [{ kind: "contains", value: "Summary", caseInsensitive: true }];
+  const suite = parseEvalSuite(raw);
+  const model = { provider: "anthropic", modelId: "claude-sonnet-4-5" };
+  const sc = scorecardRaw();
+  sc.cases[0].checks = [{ check: { caseInsensitive: true, value: "Summary", kind: "contains" } }];
+  assert.equal(checkEvalBaselineCompatibility(suite, "all", model, parseEvalRunSummary(sc)), undefined);
+
+  // Suite built in code with an explicit undefined key vs a JSON baseline without it.
+  const codeSuite = {
+    ...parseEvalSuite(validSuiteRaw()),
+    cases: parseEvalSuite(validSuiteRaw()).cases.map((c, i) =>
+      i === 0 ? { ...c, checks: [{ kind: "contains", value: "Summary", caseInsensitive: undefined } as never] } : c,
+    ),
+  };
+  assert.equal(checkEvalBaselineCompatibility(codeSuite, "all", model, parseEvalRunSummary(scorecardRaw())), undefined);
 });
