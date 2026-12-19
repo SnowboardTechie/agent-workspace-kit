@@ -21,9 +21,9 @@ Teams adopt AI workflows under different constraints: one engineer wants lightwe
 
 | Layer | Path | Purpose |
 | --- | --- | --- |
-| **Portable core** | [`packages/core`](packages/core) | Zero-Node, zero-Pi-Durable, zero-Cloudflare TypeScript contracts (`DurableStore`, `VaultStore`, `ToolEnv`, `ModelClient`, `GateController`, `WorkspaceEngine`, `createWorkspaceHandler`). |
+| **Portable core** | [`packages/core`](packages/core) | Zero-Node, zero-Pi-Durable, zero-Cloudflare TypeScript contracts (`DurableStore`, `VaultStore`, `ToolEnv`, `ModelClient`, `GateController`, `WorkspaceEngine`, `createWorkspaceHandler`, and the `eval.ts` paired eval harness `runEvalSuite`). |
 | **Model proxy** | [`packages/model-proxy`](packages/model-proxy) | TCP loopback (`127.0.0.1`) credential-isolating proxy enforcing `allowedProviders` / `deniedProviders`, `redirect: "manual"` + 3xx refusal, and secret redaction. |
-| **Local host adapter** | [`adapters/local`](adapters/local) | MacBook Pro / Linux host backed by Pi Durable + SQLite, Git/filesystem vault, loopback TCP or `0600` Unix socket (`--socket`) API server, and wake-safe polling (`scripts/poll-prs.sh`). Requires no root, `nix-darwin`, firewall edits, or VPN. |
+| **Local host adapter** | [`adapters/local`](adapters/local) | MacBook Pro / Linux host backed by Pi Durable + SQLite, Git/filesystem vault, loopback TCP or `0600` Unix socket (`--socket`) API server, wake-safe polling (`scripts/poll-prs.sh`), and the `agent-workspace` JSON CLI for agents (read-only API queries and isolated evals). Requires no root, `nix-darwin`, firewall edits, or VPN. |
 | **Cloudflare DO adapter** | [`adapters/cloudflare-do`](adapters/cloudflare-do) | Native Cloudflare Workers + Durable Objects host using DO transactional storage, DO alarms for scheduled wakeups, fail-closed `OPERATOR_TOKEN` auth, and Worker secrets. |
 | **Stateless Rust TUI** | [`tui/`](tui) | Lightweight `ratatui` operator TUI (`workspace-tui`) consuming the workspace HTTP/SSE API (`--api-url`), reading tokens via `WORKSPACE_API_TOKEN` or `--token-file`, emitting OSC 7501 Program Activity updates, and sanitizing BiDi/control characters. |
 | **Terminal hooks** | [`packages/terminal-hooks`](packages/terminal-hooks) | Thin launch, attach, and notification hooks making the same TUI work cleanly in **Rex**, **Herdr**, Ghostty, tmux, or any plain terminal, plus the Agent Tabs host runner (Rex JSON client, Pi briefing sessions, pluggable `HarnessAdapter`). |
@@ -232,6 +232,22 @@ The planner (`reconcileAgentTabs` in `@agent-workspace-kit/core`) is pure: it re
 
 ---
 
+## Evals and the `agent-workspace` CLI
+
+`agent-workspace` is a JSON-only CLI for coding agents: read-only workspace queries (`schema`, `status`, `items`, `item`) plus an isolated eval runner. It has no command that promotes a gate or performs a live write; `agent-workspace schema` lists those under `forbiddenActions`.
+
+```bash
+cd examples/pr-review-workspace
+alias agent-workspace='node ../../adapters/local/dist/src/agent-cli.js'  # built by pnpm install / pnpm run build
+agent-workspace eval --workspace . --suite evals/pr-review-suite.json --fixture-model --out /tmp/reviewer-baseline.json
+cp -R agents/reviewer agents/reviewer-candidate  # edit to test a change
+agent-workspace eval --workspace . --suite evals/pr-review-suite.json --agent-dir agents/reviewer-candidate --baseline /tmp/reviewer-baseline.json --fixture-model
+```
+
+Exit `0` means every case passed (or the comparison decided `keep`), `2` means failing cases or `discard`, and `1` is an error. Drop `--fixture-model` to run through the loopback model proxy with real provider keys. See [`docs/evals-and-agent-cli.md`](docs/evals-and-agent-cli.md).
+
+---
+
 ## Workspace HTTP/SSE API
 
 Every host adapter mounts `createWorkspaceHandler` from `packages/core` and exposes the same contract:
@@ -267,6 +283,7 @@ cargo test --manifest-path tui/Cargo.toml
 ## Documentation
 
 - [**Architecture (`docs/architecture.md`)**](docs/architecture.md) — Layered system diagram, why durable execution is an abstraction, plain-file agent folders, shadow-mode write gates, sleep/wake catch-up mechanics, Agent Tabs, and a local vs. sandboxed VM vs. Cloudflare DO comparison.
+- [**Evals & Agent CLI (`docs/evals-and-agent-cli.md`)**](docs/evals-and-agent-cli.md) — Paired eval harness (`eval.ts`), the frozen PR-review suite, the keep/discard rule, and the gate-safe `agent-workspace` JSON CLI.
 - [**Security & Threat Model (`docs/security.md`)**](docs/security.md) — Explicit trust-boundary matrix across laptop, sandboxed VM + host proxies, and Cloudflare DO; honest scope of user-space laptop isolation; untrusted PR / prompt-injection defenses; enterprise adoption checklist.
 - [**Always-On Bots & Voice (`docs/always-on-bots-and-voice.md`)**](docs/always-on-bots-and-voice.md) — For teams running a 24/7 host: how to layer conversational chat bridges and real-time voice (WebRTC + local STT/TTS) on top of the exact same HTTP/SSE API and vault seam while keeping operational noise in Rex.
 

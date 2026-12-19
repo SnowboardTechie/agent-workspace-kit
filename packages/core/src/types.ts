@@ -60,6 +60,20 @@ export type GateHolder =
   | { readonly kind: "human"; readonly id: string }
   | { readonly kind: "agent"; readonly id: string };
 
+/**
+ * Advisory eval evidence attached to a gate record. Recording an eval summary
+ * never changes a gate's mode: promotion stays a human decision.
+ */
+export interface GateEvalSummary {
+  readonly suiteId: string;
+  readonly runAt: string;
+  readonly passedCount: number;
+  readonly totalCount: number;
+  readonly passRate: number;
+  readonly holdoutPassRate?: number;
+  readonly decision?: "keep" | "discard";
+}
+
 export interface GateRecord {
   readonly scope: string;
   readonly action: string;
@@ -69,6 +83,8 @@ export interface GateRecord {
   readonly updatedAt: string;
   readonly updatedBy: string;
   readonly reason?: string;
+  /** Latest advisory eval evidence (never auto-promotes the gate). */
+  readonly lastEval?: GateEvalSummary;
 }
 
 export type VerdictValue = "approve" | "reject" | "clear";

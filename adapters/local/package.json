@@ -5,7 +5,8 @@
   "type": "module",
   "description": "Local MacBook Pro adapter for agent-workspace-kit (node:sqlite WAL, Pi Durable bridge, Git-backed Markdown vault, loopback/Unix-socket HTTP/SSE server with auto-started model proxy)",
   "bin": {
-    "agent-workspace-local": "./dist/src/cli.js"
+    "agent-workspace-local": "./dist/src/cli.js",
+    "agent-workspace": "./dist/src/agent-cli.js"
   },
   "exports": {
     ".": {
@@ -27,6 +28,7 @@
   },
   "scripts": {
     "build": "tsc -b",
+    "prepare": "tsc -b",
     "test": "node --test test/*.test.ts",
     "start": "node src/cli.ts"
   }

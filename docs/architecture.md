@@ -170,6 +170,11 @@ Autonomy is earned incrementally, per `(scope, action)` pair (for example, `scop
    - `"clear"` resets the item back to `"needs_review"` without altering gate mode.
 3. **Explicit promotion only:** Once the team trusts an agent's output quality, an operator explicitly sets the gate to `"live"` via `POST /api/gates/:scope/:action` with an audit `reason` and optional `GateHolder` (`human` or `agent`).
 4. **Automatic demotion on rejection:** Whenever an operator submits a `"reject"` verdict on an item carrying a `proposedAction`, `GateController.recordVerdict()` **automatically demotes a `"live"` gate back to `"shadow"`** and resets `consecutiveApprovals` to `0`. Trust is gained deliberately and revoked immediately on a bad proposal.
+5. **Eval evidence is advisory:** `GateController.recordEvalSummary()` attaches a compact eval summary (`toGateEvalSummary`) to a gate as `lastEval` but always keeps its current mode, so a passing eval never promotes `shadow` to `live`.
+
+### Paired eval harness
+
+`packages/core/src/eval.ts` (`runEvalSuite`, `parseEvalSuite`, `evaluateOutput`, `compareEvalRuns`) runs a frozen suite of cases against an agent folder with the same `buildAgentSystemPrompt` that `WorkspaceEngine` uses, grades outputs with deterministic checks, and decides `keep` or `discard` against a baseline with a preregistered rule (any dev or holdout regression discards). It only reads the vault and never touches `DurableStore` or `GateController`. The `agent-workspace` CLI in `adapters/local` wraps it for agents' inner loop with read-only and isolated-eval commands only; see [`docs/evals-and-agent-cli.md`](evals-and-agent-cli.md).
 
 ---
 

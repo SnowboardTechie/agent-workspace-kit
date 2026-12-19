@@ -1,4 +1,4 @@
-import { assertProviderAllowed, loadAgentFolder } from "./agent-folder.ts";
+import { assertProviderAllowed, buildAgentSystemPrompt, loadAgentFolder } from "./agent-folder.ts";
 import { GateController } from "./gates.ts";
 import { MemoryEventBus, type DurableStore, type ModelClient, type VaultStore, type WorkspaceEventBus } from "./runtime.ts";
 import type {
@@ -319,18 +319,10 @@ export class WorkspaceEngine {
       );
     }
 
-    const skillBlock =
-      agent.skills.length > 0
-        ? "\n\n## Skills\n\n" +
-          agent.skills
-            .map((s) => `### ${s.name}\n${s.description ? `${s.description}\n\n` : ""}${s.content}`)
-            .join("\n\n")
-        : "";
-
     try {
       const response = await this.#modelClient.complete({
         model: agent.model,
-        system: `${agent.instructions}${skillBlock}`,
+        system: buildAgentSystemPrompt(agent),
         prompt: input.promptInput,
         agentName: agent.name,
         taskKey: item.id,

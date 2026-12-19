@@ -1,9 +1,10 @@
-import type {
-  AgentDefinition,
-  DurableStore,
-  ModelRef,
-  ScheduledWakeup,
-  ThinkingLevel,
+import {
+  buildAgentSystemPrompt,
+  type AgentDefinition,
+  type DurableStore,
+  type ModelRef,
+  type ScheduledWakeup,
+  type ThinkingLevel,
 } from "@agent-workspace-kit/core";
 import { SqliteDurableStore, type SqliteDurableStoreOptions } from "./sqlite-store.ts";
 
@@ -25,17 +26,10 @@ export interface PiDurableAgentConfig {
  * the agent's instructions section).
  */
 export function toPiDurableAgentConfig(agent: AgentDefinition): PiDurableAgentConfig {
-  const skillSection =
-    agent.skills.length > 0
-      ? "\n\n## Skills\n\n" +
-        agent.skills
-          .map((s) => `### ${s.name}\n${s.description ? `${s.description}\n\n` : ""}${s.content}`)
-          .join("\n\n")
-      : "";
   return {
     model: { ...agent.model },
     thinkingLevel: agent.thinkingLevel,
-    instructions: `${agent.instructions}${skillSection}`,
+    instructions: buildAgentSystemPrompt(agent),
     tools: [...agent.tools],
     maxTurns: agent.maxTurns,
   };
