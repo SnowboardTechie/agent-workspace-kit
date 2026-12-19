@@ -202,6 +202,23 @@ export function renderAgentInstructions(
 }
 
 /**
+ * Assemble the exact system prompt sent to the model for an agent folder:
+ * `AGENTS.md` instructions followed by a `## Skills` block with one
+ * `### <skill name>` section per skill. Shared by `WorkspaceEngine` and the
+ * eval harness so production runs and eval runs cannot drift.
+ */
+export function buildAgentSystemPrompt(agent: AgentDefinition): string {
+  const skillBlock =
+    agent.skills.length > 0
+      ? "\n\n## Skills\n\n" +
+        agent.skills
+          .map((s) => `### ${s.name}\n${s.description ? `${s.description}\n\n` : ""}${s.content}`)
+          .join("\n\n")
+      : "";
+  return `${agent.instructions}${skillBlock}`;
+}
+
+/**
  * Parse a SKILL.md document with optional YAML-style `---` frontmatter.
  */
 export function parseSkillMarkdown(path: string, raw: string, fallbackName: string): SkillDefinition {
